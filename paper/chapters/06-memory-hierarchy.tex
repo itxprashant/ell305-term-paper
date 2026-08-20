@@ -1,0 +1,1619 @@
+% ---------------------------------------------------------------------------
+% Chapter 6 -- The GPU memory hierarchy            budget: 20 pages
+% ---------------------------------------------------------------------------
+\chapter{The GPU Memory Hierarchy}
+\label{ch:memory}
+
+\textbookmap{Primary: \bca{11.1}, \bca{11.1.6}, \bca{11.1.7}, \bca{11.1.8},
+\bca{11.2}, \bca{11.3}. Secondary: \bca{12.2.2}, \bcaapp{B.2.3}.}
+
+The previous three chapters spent their effort on control: how a warp issues,
+what happens when its lanes disagree, and what the hardware charges for that
+disagreement. This chapter changes the subject to data, and it will argue that
+almost nothing new has to be invented to do so. The GPU memory hierarchy is
+built out of the same two ideas that \bcabook{} develops for a uniprocessor in
+\bca{11.1}: exploit spatial locality by moving data in blocks rather than in
+words, and put a small fast store close to the datapath so that reused data is
+not fetched twice. What changes is the width at which those ideas are applied.
+A conventional cache line exists because one instruction that touches address
+$a$ is likely to be followed by one that touches $a+4$; a GPU sector exists
+because thirty-two lanes touching thirty-two addresses \emph{in the same
+instruction} are likely to be touching neighbours. Coalescing is not an exotic
+mechanism. It is the spatial-locality argument of \bca{11.1.8}, restated at the
+granularity of thirty-two simultaneous addresses instead of thirty-two
+consecutive ones.
+
+The second half of the chapter makes a parallel claim about the on-chip
+scratchpad. Shared memory is not a new kind of storage; it is a cache whose
+three policy decisions have been handed to the programmer. Its allocation
+policy is the tiling schedule, its replacement policy is the loop structure,
+and the hazard that in a set-associative cache would be called a conflict miss
+appears here as a bank conflict. Once the reader accepts that translation, the
+whole of \bca{11.2} and \bca{11.3} carries over, and the padding trick that
+removes a $32$-way bank conflict turns out to be the same arithmetic as the
+array-padding trick that removes a set-conflict in a direct-mapped cache.
+
+\begin{keypoint}{The claim this chapter argues}
+Coalescing is the spatial-locality argument behind the cache line of
+\bca{11.1.8}, evaluated over the thirty-two addresses that one warp instruction
+presents at once; and shared memory is a software-managed cache whose
+replacement policy is the programmer's loop nest and whose associativity hazard
+is the bank conflict. Neither mechanism is specific to graphics. Both are
+consequences of executing one memory instruction on behalf of thirty-two lanes.
+\end{keypoint}
+
+\Cref{tab:ch6-crosswalk} states the translation in advance, so that the rest of
+the chapter can be read as a defence of its right-hand column rather than as a
+list of GPU-specific facts to be memorised.
+
+\begin{table}[tb]
+\centering
+\caption[Every mechanism this chapter examines, set beside the uniprocessor idea it restates]{Every mechanism this chapter examines, set beside the uniprocessor
+idea it restates. The reader should conclude that the GPU memory hierarchy
+introduces no new principle; what it changes is the width at which each
+principle is evaluated, and every entry in the last column is a consequence of
+that width.}
+\label{tab:ch6-crosswalk}
+\footnotesize
+\begin{tabular}{@{}p{0.19\linewidth}p{0.22\linewidth}p{0.11\linewidth}p{0.35\linewidth}@{}}
+\toprule
+\textbf{GPU mechanism} & \textbf{Textbook idea} & \textbf{Section} &
+\textbf{What the width changes} \\
+\midrule
+Sector, coalescing & Cache block; spatial locality & \bca{11.1.8} &
+  The locality bet is settled across 32 lanes of one instruction instead of
+  across successive instructions \\
+\addlinespace
+Shared memory & Scratchpad; software-managed cache & \bca{11.1.7}, \bca{11.2} &
+  Admission and replacement move from the hardware into the loop nest \\
+\addlinespace
+Bank conflict & Conflict miss; set pressure & \bca{11.2} &
+  32 banks rather than $n$ sets; the degree is $\gcd(k,32)$ \\
+\addlinespace
+Row padding & Array padding to break set conflicts & \bca{11.3} &
+  Identical arithmetic, with 32 as the modulus \\
+\addlinespace
+Barrier plus shared array & Shared-memory communication model & \bca{12.2.2} &
+  Available at block scope only; there is no device-wide barrier \\
+\addlinespace
+Resident warps & Multithreading to tolerate latency & \bca{11.1.6} &
+  Thousands of contexts, so no state is saved or restored on a switch \\
+\addlinespace
+L2 slices & Shared last-level cache & \bca{11.1.7} &
+  Sliced across the memory partitions, so bandwidth requires address spread \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{The hierarchy, level by level}
+\label{sec:ch6-levels}
+
+\Cref{fig:ch6-hierarchy} draws the four levels that a CUDA thread can reach,
+in the order the hardware searches them. Three of them are on the die and one
+is not, and the whole design follows from that asymmetry.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \node[memblk, minimum width=3.6cm, minimum height=9mm] (rf) at (0,0)
+    {Register file (per \sm{})};
+  \node[memblk, minimum width=5.6cm, minimum height=9mm] (l1) at (0,-1.5)
+    {Unified L1 data cache $+$ \smem{} (per \sm{})};
+  \node[memblk, minimum width=7.6cm, minimum height=9mm] (l2) at (0,-3.0)
+    {L2 cache, chip-wide, sliced across the memory partitions};
+  \node[memblk, minimum width=9.2cm, minimum height=9mm] (dr) at (0,-4.5)
+    {Off-chip DRAM (HBM2 or GDDR6)};
+
+  \draw[dataflow] (rf.south) -- (l1.north);
+  \draw[dataflow] (l1.south) -- (l2.north);
+  \draw[dataflow] (l2.south) -- (dr.north);
+
+  \node[note, anchor=west, text width=3.5cm] at (4.8,0)
+    {256\,KiB per \sm{}; $\sim$4-cycle dependent issue};
+  \node[note, anchor=west, text width=3.5cm] at (4.8,-1.5)
+    {128\,KiB per \sm{}, $\le$96\,KiB as \smem{}; $\sim$28 / $\sim$19 cycles};
+  \node[note, anchor=west, text width=3.5cm] at (4.8,-3.0)
+    {6\,MiB chip-wide; $\sim$193 cycles};
+  \node[note, anchor=west, text width=3.5cm] at (4.8,-4.5)
+    {16\,GiB, 900\,\gbs{} peak; several hundred cycles};
+
+  \draw[brace] (-4.85,0.45) -- (-4.85,-4.95);
+  \node[lbl, rotate=90, anchor=south] at (-5.05,-2.25)
+    {capacity grows, bandwidth falls};
+\end{tikzpicture}
+\caption[The four levels a CUDA thread can address on a Volta V100, drawn to the same convention as\,\ldots]{The four levels a CUDA thread can address on a Volta V100, drawn to
+the same convention as a conventional hierarchy: capacity increases downwards
+and bandwidth falls. The unusual feature is the top of the stack, where the
+register file is larger than the L1 cache beneath it, which inverts the CPU
+ordering and is what makes the register file, rather than the cache, the
+GPU's principal reuse structure. Capacities are published
+\citep{nvidia_volta_whitepaper}; latencies are pointer-chase measurements of
+one chip \citep{jia2018volta}.}
+\label{fig:ch6-hierarchy}
+\end{figure}
+
+\subsection{Registers}
+
+The register file is the largest fast store on the chip, which is the first
+thing that distinguishes this hierarchy from the one in \bca{11.1.7}. A Volta
+\sm{} contains $65{,}536$ 32-bit registers, that is $256$\,KiB, and an
+80-\sm{} V100 therefore carries $80 \times 256\,\text{KiB} = 20$\,MiB of
+register storage \citep{nvidia_volta_whitepaper}. That derived figure is more
+than three times the $6$\,MiB of L2 on the same die. Nothing comparable
+happens on a CPU, where the architectural register file is a few hundred bytes
+per core and the reuse burden falls on L1.
+
+The registers are private per thread and are allocated statically by the
+compiler, so the register file is also the mechanism by which many warps stay
+resident simultaneously: a context switch between warps is free precisely
+because no register state moves. \Cref{ch:sm} developed that point; here we
+only need its memory-system consequence, which is that register pressure and
+occupancy are the same resource seen from two sides.
+
+\subsection{The unified L1 and scratchpad}
+
+Below the registers sits a single physical array that serves two logical
+purposes. On Volta it is $128$\,KiB per \sm{} and can be partitioned so that up
+to $96$\,KiB is addressable as shared memory, the remainder behaving as a
+hardware-managed L1 data cache \citep{nvidia_volta_whitepaper,
+choquette2018volta}. Turing offers $96$\,KiB with up to $64$\,KiB shared
+\citep{nvidia_turing_whitepaper}, Ampere $192$\,KiB with up to $164$\,KiB
+shared \citep{nvidia_ampere_whitepaper}, and Hopper $256$\,KiB with up to
+$227$\,KiB shared \citep{nvidia_hopper_whitepaper}. The merge of scratchpad
+and cache into one array is the clearest possible statement that the vendor
+regards them as the same storage under two management policies, which is the
+position this chapter argues from.
+
+\subsection{L2 and the memory partitions}
+
+The L2 is chip-wide, shared by every \sm{}, and physically sliced so that each
+slice sits in front of one memory partition. An address is hashed to a slice,
+so L2 capacity is shared but L2 \emph{bandwidth} is only usable if the access
+stream spreads across slices. This is the point of contact with
+\bca{12.2.2}: the L2 is the coherence and communication point for the whole
+device, in the same sense that a shared last-level cache is for a multicore.
+Capacity has grown faster than any other level, from $6$\,MiB on Volta to
+$40$\,MiB on Ampere and $50$\,MiB on Hopper \citep{nvidia_ampere_whitepaper,
+nvidia_hopper_whitepaper}, and on Hopper the array is split into halves whose
+access latencies differ noticeably depending on which half a request lands in
+\citep{luo2024hopperbench, luo2025hopperdissect}. \Cref{fig:ch6-partitions}
+draws the arrangement, because the slicing is what makes the pathology of
+\cref{sec:ch6-limits} possible: a stride that happens to map most of a kernel's
+addresses onto one slice leaves the remaining slices, and their DRAM channels,
+idle.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.94, transform shape]
+  \foreach \ii in {0,...,5} {
+    \node[ctrlblk, minimum width=1.5cm, minimum height=6mm]
+      (sm\ii) at (\ii*2.0,1.9) {\sm{}\ \ii};
+  }
+  \node[note, anchor=west] at (10.6,1.9) {$\dots$ 80 in all};
+  \node[netblk, minimum width=11.5cm, minimum height=7mm] (xbar) at (5.0,0.75)
+    {chip-wide crossbar: an address is hashed to a slice};
+  \foreach \ii in {0,...,5} {
+    \draw[flow] (sm\ii.south) -- (sm\ii.south |- xbar.north);
+  }
+  \foreach \ii in {0,...,5} {
+    \ifnum\ii=2
+      \node[badblk, minimum width=1.5cm, minimum height=6mm]
+        (l2\ii) at (\ii*2.0,-0.5) {L2 slice \ii};
+    \else
+      \node[memblk, minimum width=1.5cm, minimum height=6mm]
+        (l2\ii) at (\ii*2.0,-0.5) {L2 slice \ii};
+    \fi
+    \node[memblk, minimum width=1.5cm, minimum height=6mm]
+      (dr\ii) at (\ii*2.0,-1.8) {DRAM \ii};
+    \draw[flow] (l2\ii.south) -- (dr\ii.north);
+    \draw[flow] (l2\ii.north |- xbar.south) -- (l2\ii.north);
+  }
+  \node[note, anchor=west, text width=12cm, align=left] at (-1.0,-2.75)
+    {Slice 2 shaded red: under a stride that concentrates addresses on one
+     slice, five sixths of the L2 bandwidth and five sixths of the DRAM
+     channels are unused, and the kernel measures a small fraction of the
+     quoted peak.};
+\end{tikzpicture}
+\caption[The L2 is one logical cache but many physical slices, each in front of its own memory\,\ldots]{The L2 is one logical cache but many physical slices, each in front of
+its own memory partition, with an unpublished hash deciding which slice an
+address belongs to. The reader should conclude that the vendor's peak bandwidth
+figure is only attainable by an address stream that spreads across all slices,
+which is why partition camping is a real effect even though the hash that would
+let a programmer predict it is not documented.}
+\label{fig:ch6-partitions}
+\end{figure}
+
+\subsection{DRAM}
+
+The bottom level is off-chip and is the only one whose peak bandwidth the
+vendor quotes directly: $900$\,\gbs{} of HBM2 on a V100
+\citep{nvidia_volta_whitepaper}, $320$\,\gbs{} of GDDR6 on a T4
+\citep{nvidia_turing_whitepaper}, and $3.35$\,\tbs{} of HBM3 on an
+80\,GiB H100 SXM \citep{nvidia_hopper_whitepaper}. Those are large absolute
+numbers, and the temptation is to conclude that the memory system is generous.
+\Cref{sec:ch6-little} argues the opposite: a large bandwidth combined with a
+large latency is precisely the configuration that requires the most
+concurrency to exploit, and the resident warp population exists to supply it.
+
+\begin{table}[tb]
+\centering
+\caption[Every quantity this chapter uses about the physical hierarchy, separated by provenance]{Every quantity this chapter uses about the physical hierarchy,
+separated by provenance. The reader should conclude that capacities are
+architectural facts the vendor publishes, whereas every latency is an inference
+drawn by a microbenchmark from one particular chip and is not a guarantee;
+the two kinds of number are never combined here without saying so.}
+\label{tab:ch6-capacities}
+\footnotesize
+\begin{threeparttable}
+\begin{tabular}{@{}llllc@{}}
+\toprule
+\textbf{Level} & \textbf{Chip} & \textbf{Quantity} & \textbf{Value} &
+\textbf{Kind\tnote{a}} \\
+\midrule
+Registers        & V100 & capacity/\sm{}       & 256\,KiB ($65{,}536$ regs) & P \\
+Registers        & V100 & dependent-issue      & $\sim$4 cycles                      & M \\
+L1 $+$ \smem{}   & V100 & unified array        & 128\,KiB ($\le$96\,KiB \smem{})     & P \\
+L1 hit           & V100 & latency              & $\sim$28 cycles                     & M \\
+\smem{}          & V100 & latency              & $\sim$19 cycles                     & M \\
+L2               & V100 & capacity             & 6\,MiB                              & P \\
+L2 hit           & V100 & latency              & $\sim$193 cycles                    & M \\
+DRAM             & V100 & capacity, peak       & 16\,GiB HBM2, 900\,\gbs{}           & P \\
+DRAM             & V100 & latency              & several hundred\tnote{b}            & M \\
+\addlinespace
+L1 $+$ \smem{}   & T4   & unified array        & 96\,KiB ($\le$64\,KiB \smem{})      & P \\
+L1 hit           & T4   & latency              & $\sim$32 cycles                     & M \\
+L2               & T4   & capacity             & 4\,MiB                              & P \\
+DRAM             & T4   & capacity, peak       & 16\,GiB GDDR6, 320\,\gbs{}          & P \\
+\addlinespace
+L1 $+$ \smem{}   & A100 & unified array        & 192\,KiB ($\le$164\,KiB \smem{})    & P \\
+L2               & A100 & capacity             & 40\,MiB, two partitions             & P \\
+L1 hit           & A100 & latency              & $\sim$33 cycles                     & M \\
+\addlinespace
+L1 $+$ \smem{}   & H100 & unified array        & 256\,KiB ($\le$227\,KiB \smem{})    & P \\
+L2               & H100 & capacity             & 50\,MiB, two halves                 & P \\
+L2 hit           & H100 & latency              & strongly non-uniform\tnote{c}       & M \\
+DRAM             & H100 & capacity, peak       & 80\,GiB HBM3, 3.35\,\tbs{}          & P \\
+\addlinespace
+Cache line       & V100 & L1 block             & 128\,B, four 32\,B sectors          & M \\
+Sector           & ---  & granularity          & 32\,B                               & P \\
+\smem{} banks    & ---  & organisation         & 32 banks of 4\,B words              & P \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item[a] P: published by the vendor
+  \citep{nvidia_volta_whitepaper, nvidia_turing_whitepaper,
+  nvidia_ampere_whitepaper, nvidia_hopper_whitepaper, nvidia_cuda_guide,
+  nvidia_nsight_compute}.
+  M: measured by a microbenchmark study on the named chip
+  \citep{jia2018volta, jia2019turing, abdelkhalik2022ampere,
+  luo2024hopperbench, luo2025hopperdissect}, using the dependent pointer-chase
+  methodology introduced by \citet{wong2010demystifying} and extended to the
+  full hierarchy by \citet{mei2017memoryhierarchy}.
+\item[b] Reported DRAM latencies vary by well over a factor of two across
+  studies and across chips of the same generation, because they depend on
+  whether the chase misses in the translation structures. We therefore use the
+  order of magnitude only, and \cref{sec:ch6-little} states its assumption
+  explicitly rather than quoting a single number as fact.
+\item[c] The Hopper L2 is physically split, and \citet{luo2024hopperbench}
+  measure a substantial difference between near-half and far-half hits. A
+  single scalar latency is not a meaningful description of this level.
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+\subsection{The shape of the hierarchy, compared}
+
+\Cref{fig:ch6-cpu-gpu-shape} puts the two hierarchies side by side, and three
+differences are structural rather than quantitative. First, the GPU has fewer
+levels: there is no L3, and the L2 talks to DRAM directly. Second, the
+capacity ordering at the top is inverted, because the register file is larger
+than the cache below it. Third, and most consequential, the ratio of bandwidth
+to capacity runs the other way. A CPU hierarchy is designed so that a large
+last-level cache can hold a working set and thereby avoid DRAM; a GPU
+hierarchy is designed so that DRAM can be streamed at high bandwidth, with the
+caches present mainly to reduce request count and to service broadcast reads,
+not to hold a working set. On a V100 the entire L2 is $6$\,MiB against
+$16$\,GiB of DRAM, a ratio of about $1{:}2700$; a server CPU with $32$\,MiB of
+L3 against $128$\,GiB of DRAM sits at about $1{:}4000$, which is comparable,
+but the per-thread figures are not. Divide the V100's L2 by the $163{,}840$
+threads that can be simultaneously resident on 80 \sm{}s at 2048 threads each,
+and each thread's share is $6\,\text{MiB} / 163{,}840 = 38$\,bytes. That
+derived number, roughly ten machine words per thread, is the honest statement
+of what GPU caches are for, and \cref{fig:ch6-per-thread-cache} shows that it
+has improved across four generations without coming anywhere near the CPU
+figure.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  symbolic x coords={V100,T4,A100,H100,server CPU},
+  xtick=data,
+  ymode=log,
+  ymin=10, ymax=3000000,
+  ylabel={last-level cache bytes per resident thread},
+  bar width=15pt,
+  nodes near coords,
+  point meta=explicit symbolic,
+  every node near coord/.append style={font=\sffamily\tiny,
+    color=simtgray!30!black}
+]
+\addplot[fill=simtblue!35, draw=simtblue!70!black] coordinates {
+  (V100,38) [38\,B] (T4,102) [102\,B] (A100,190) [190\,B] (H100,194) [194\,B]
+  (server CPU,524288) [512\,KiB]};
+\end{axis}
+\end{tikzpicture}
+\caption[Last-level cache capacity divided by the number of threads that can be simultaneously\,\ldots]{Last-level cache capacity divided by the number of threads that can be
+simultaneously resident, derived from published capacities, \sm{} counts and
+per-\sm{} thread limits; note the logarithmic axis. The reader should conclude
+that a GPU cache holds a few tens or hundreds of bytes per thread against a
+CPU's half megabyte, and therefore that it exists to merge and broadcast
+requests rather than to hold a working set.}
+\label{fig:ch6-per-thread-cache}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \node[hdr] at (-3.4,0.9) {CPU core};
+  \node[memblk, minimum width=1.0cm, minimum height=6mm] at (-3.4,0.2) {regs};
+  \node[memblk, minimum width=1.8cm, minimum height=6mm] at (-3.4,-0.6) {L1 32\,KiB};
+  \node[memblk, minimum width=2.8cm, minimum height=6mm] at (-3.4,-1.4) {L2 1\,MiB};
+  \node[memblk, minimum width=4.0cm, minimum height=6mm] at (-3.4,-2.2) {L3 32\,MiB};
+  \node[memblk, minimum width=5.2cm, minimum height=6mm] at (-3.4,-3.0) {DRAM};
+
+  \draw[simtgray!40] (0,1.2) -- (0,-3.6);
+
+  \node[hdr] at (3.4,0.9) {GPU \sm{}};
+  \node[memblk, minimum width=2.6cm, minimum height=6mm] at (3.4,0.2) {regs 256\,KiB};
+  \node[memblk, minimum width=2.0cm, minimum height=6mm] at (3.4,-0.6) {L1$+$\smem{} 128\,KiB};
+  \node[memblk, minimum width=3.4cm, minimum height=6mm] at (3.4,-1.4) {L2 6\,MiB};
+  \node[memblk, minimum width=5.2cm, minimum height=6mm] at (3.4,-2.2) {DRAM 16\,GiB};
+  \node[idleblk, minimum width=5.2cm, minimum height=6mm, dashed] at (3.4,-3.0)
+    {no further level};
+
+  \node[note, text width=4.4cm] at (-3.4,-4.1)
+    {reuse is the cache's job; register file is tiny};
+  \node[note, text width=4.4cm] at (3.4,-4.1)
+    {reuse is the register file's and scratchpad's job; caches mostly reduce
+     request count};
+\end{tikzpicture}
+\caption[Block widths are drawn on a logarithmic capacity scale, and the point of the comparison is\,\ldots]{Block widths are drawn on a logarithmic capacity scale, and the point
+of the comparison is the crossing at the top: on the CPU each level is strictly
+larger than the one above it, whereas on the GPU the register file is twice the
+size of the L1 beneath it. The reader should conclude that a GPU kernel which
+relies on cache capacity for reuse is using the wrong structure, and that
+register blocking and scratchpad tiling are the intended mechanisms.}
+\label{fig:ch6-cpu-gpu-shape}
+\end{figure}
+
+\section{Spatial locality restated for thirty-two lanes}
+\label{sec:ch6-coalescing}
+
+We can now derive coalescing rather than assert it. Fix a warp of $W=32$
+lanes executing a single load instruction. Lane $i$ presents a byte address
+$a_i$. The memory system does not fetch bytes; it fetches \emph{sectors} of
+$G=32$ bytes, four of which make up the $128$-byte L1 cache line
+\citep{nvidia_nsight_compute, jia2018volta}. The hardware collects the 32
+addresses, computes the set of distinct sectors they fall into, and issues one
+transaction per distinct sector. Everything else in this section is
+book-keeping on that one sentence, and \cref{fig:ch6-request-path} draws the
+path that the book-keeping describes.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.94, transform shape]
+  \node[ctrlblk, minimum width=1.9cm, minimum height=1.1cm] (warp) at (0,0)
+    {warp\\32 addresses\\$a_0 \dots a_{31}$};
+  \node[ctrlblk, minimum width=1.9cm, minimum height=1.1cm] (coal) at (2.9,0)
+    {address\\coalescer};
+  \node[memblk, minimum width=1.9cm, minimum height=1.1cm] (l1) at (5.8,0)
+    {L1TEX\\128\,B line\\$4\times$32\,B sector};
+  \node[netblk, minimum width=1.9cm, minimum height=1.1cm] (xb) at (8.7,0)
+    {crossbar};
+  \node[memblk, minimum width=1.9cm, minimum height=1.1cm] (l2) at (11.6,0)
+    {L2 slice};
+  \node[memblk, minimum width=1.9cm, minimum height=1.1cm] (dr) at (11.6,-2.1)
+    {DRAM\\partition};
+
+  \draw[flow] (warp) -- node[note, above] {1 instr.} (coal);
+  \draw[dataflow] (coal) -- node[note, above] {$|S|$ sector} node[note, below]
+    {requests} (l1);
+  \draw[dataflow] (l1) -- node[note, above] {misses} (xb);
+  \draw[dataflow] (xb) -- node[note, above] {hashed} (l2);
+  \draw[dataflow] (l2) -- node[note, right] {miss} (dr);
+  \draw[dataflow] (dr.west) -- ++(-1.1,0) |- (l1.south east);
+
+  \node[note, anchor=west, text width=12.2cm, align=left] at (-1.0,-3.1)
+    {The coalescer is the only stage that can reduce the request count, and it
+     can do so only by exploiting agreement between lane addresses. Nothing
+     downstream of it recovers bandwidth wasted upstream.};
+\end{tikzpicture}
+\caption[The path of one warp-wide load]{The path of one warp-wide load. The address coalescer converts 32 lane
+addresses into $|S|$ sector requests, and every later stage is charged per
+sector, not per lane. The reader should conclude that the entire cost model of
+this chapter is decided in one stage, before the request reaches any cache, and
+therefore that it is decided by the source program's address arithmetic rather
+than by any cache policy.}
+\label{fig:ch6-request-path}
+\end{figure}
+
+Let $S = \{\lfloor a_i / G \rfloor : 0 \le i < W\}$ be the set of sectors
+touched. The transaction count is
+\begin{equation}
+  n_{\text{txn}} = |S| \le W,
+  \label{eq:ch6-txn}
+\end{equation}
+and if each lane consumes $s$ bytes, the fraction of the fetched traffic the
+warp actually uses is
+\begin{equation}
+  E = \frac{W s}{G \, n_{\text{txn}}}.
+  \label{eq:ch6-efficiency}
+\end{equation}
+Both quantities are derived; neither is measured. \Cref{eq:ch6-efficiency} is
+the whole of the coalescing story, and the five patterns below are simply five
+evaluations of it.
+
+\subsection{The five patterns}
+
+\paragraph{Contiguous and aligned.} Lane $i$ reads element $i$ of a
+$4$-byte array whose base is a multiple of $128$. The addresses span exactly
+$32 \times 4 = 128$ bytes, which is four sectors, so $n_{\text{txn}} = 4$ and
+$E = (32 \times 4)/(32 \times 4) = 1$. Every byte fetched is consumed.
+\Cref{fig:ch6-coalesced-map} draws it.
+
+\paragraph{Contiguous but misaligned.} Shift the same access by
+$\delta$ elements, $0 < \delta < 8$. The $128$-byte span now starts inside a
+sector and ends inside another, so it straddles five: $n_{\text{txn}} = 5$ and
+$E = 128/160 = 0.80$. The warp pays a $25\%$ traffic surcharge for a
+misalignment of as little as one element, and \cref{fig:ch6-misaligned} shows
+where the wasted bytes are. Note what this is: it is exactly the
+straddling-block penalty of an unaligned scalar access in \bca{11.1.8}, except
+that a scalar CPU access straddles at most one extra block whereas here the
+same event costs a fifth of the bandwidth of a single instruction.
+
+\paragraph{Strided.} Lane $i$ reads element $ik$. The byte stride is $ks$, and
+the number of distinct sectors is
+\begin{equation}
+  n_{\text{txn}}(k,s) = \min\!\left(W,\ \left\lceil \frac{W k s}{G}
+    \right\rceil\right),
+  \label{eq:ch6-stride}
+\end{equation}
+because the addresses cover a span of $Wks$ bytes but cannot occupy more
+sectors than there are lanes. For $s=4$ this evaluates to $\min(32, 4k)$, so
+$k=2$ gives eight transactions and $E = 128/256 = 0.5$, and $k \ge 8$ gives the
+saturated value $n_{\text{txn}} = 32$, $E = s/G = 0.125$. Substituting
+\cref{eq:ch6-stride} into \cref{eq:ch6-efficiency} gives the clean statement
+that below saturation $E = 1/k$ and above it $E = s/G$; the transition happens
+at $k = G/s$. \Cref{fig:ch6-efficiency-stride} plots the result and
+\cref{fig:ch6-strided-map} draws the $k=2$ case.
+
+\paragraph{Scattered.} If the 32 addresses fall in 32 distinct sectors, then
+$n_{\text{txn}} = 32$ and $E = s/G$, which for four-byte elements is $12.5\%$.
+The important observation is that this equals the saturated strided case: once
+a stride is large enough to give every lane its own sector, further scattering
+costs nothing more. There is a floor, and it is $s/G$.
+
+\paragraph{Broadcast.} If all 32 lanes present the same address, $|S| = 1$ and
+one transaction serves the entire warp. This is the cheapest possible access
+and is why a lookup table indexed by a block-uniform value is not a
+performance problem. \Cref{eq:ch6-efficiency} is not the right measure here,
+because the same four bytes are delivered to all 32 lanes; the honest statement
+is that the request costs one transaction and moves $32$ bytes.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \foreach \sx in {0,...,3} {
+    \foreach \wx in {0,...,7} {
+      \pgfmathtruncatemacro{\lane}{8*\sx+\wx}
+      \draw[fill=simtgreen!28, draw=simtgreen!70!black]
+        (\sx*3.2+\wx*0.4, 0) rectangle ++(0.4,0.62);
+      \node[font=\sffamily\tiny] at (\sx*3.2+\wx*0.4+0.2, 0.31) {\lane};
+    }
+    \pgfmathtruncatemacro{\lo}{32*\sx}
+    \pgfmathtruncatemacro{\hi}{32*\sx+31}
+    \draw[draw=simtblue!70!black, thick] (\sx*3.2,0) rectangle (\sx*3.2+3.2,0.62);
+    \node[note] at (\sx*3.2+1.6,-0.32) {sector \sx: bytes \lo--\hi};
+  }
+  \node[lbl, anchor=west] at (0,1.35) {one \code{LD.E} instruction, 32 lanes,
+    4-byte elements, base aligned to 128\,B};
+  \draw[brace] (0,1.05) -- (12.8,1.05);
+  \node[note, anchor=west] at (0,-0.95)
+    {$n_{\text{txn}}=4$, bytes fetched $=4\times32=128$, bytes used $=128$,
+     $E=128/128=100\%$ (derived)};
+\end{tikzpicture}
+\caption[In the aligned contiguous case the warp's 32 lane addresses tile four sectors exactly, so\,\ldots]{In the aligned contiguous case the warp's 32 lane addresses tile four
+sectors exactly, so the transaction count reaches the lower bound of
+\cref{eq:ch6-txn} and no fetched byte is discarded. This is the only pattern
+for which the memory system does no wasted work, and every other pattern in
+this section is measured against it.}
+\label{fig:ch6-coalesced-map}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \foreach \sx in {0,...,7} {
+    \foreach \wx in {0,...,7} {
+      \ifodd\wx
+        \draw[fill=simtred!25, draw=simtred!70!black]
+          (\sx*1.6+\wx*0.2, 0) rectangle ++(0.2,0.62);
+      \else
+        \draw[fill=simtgreen!28, draw=simtgreen!70!black]
+          (\sx*1.6+\wx*0.2, 0) rectangle ++(0.2,0.62);
+      \fi
+    }
+    \draw[draw=simtblue!70!black, thick] (\sx*1.6,0) rectangle (\sx*1.6+1.6,0.62);
+    \node[note] at (\sx*1.6+0.8,-0.3) {\sx};
+  }
+  \node[note, anchor=west] at (0,-0.72) {sector index};
+  \node[lbl, anchor=west] at (0,1.3) {same instruction, stride $k=2$ elements};
+  \draw[brace] (0,1.0) -- (12.8,1.0);
+  \node[note, anchor=west] at (0,-1.25)
+    {$n_{\text{txn}}=8$, fetched $=8\times32=256$\,B, used $=128$\,B,
+     $E=128/256=50\%$ (derived). Red cells are fetched and discarded.};
+\end{tikzpicture}
+\caption[Doubling the stride doubles the transaction count without changing the useful payload, so\,\ldots]{Doubling the stride doubles the transaction count without changing the
+useful payload, so half of every sector crossing the interconnect is thrown
+away. The reader should conclude that stride, not total footprint, is what a
+warp pays for: the same 128 bytes of data cost twice the DRAM traffic purely
+because of how they are spaced.}
+\label{fig:ch6-strided-map}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % five sectors, 1.9cm each, 8 words of 0.2375
+  \foreach \sx in {0,...,4} {
+    \foreach \wx in {0,...,7} {
+      \pgfmathtruncatemacro{\wg}{8*\sx+\wx}
+      \ifnum\wg<3
+        \draw[fill=simtred!25, draw=simtred!70!black]
+          (\sx*1.9+\wx*0.2375, 0) rectangle ++(0.2375,0.62);
+      \else
+        \ifnum\wg>34
+          \draw[fill=simtred!25, draw=simtred!70!black]
+            (\sx*1.9+\wx*0.2375, 0) rectangle ++(0.2375,0.62);
+        \else
+          \draw[fill=simtgreen!28, draw=simtgreen!70!black]
+            (\sx*1.9+\wx*0.2375, 0) rectangle ++(0.2375,0.62);
+        \fi
+      \fi
+    }
+    \draw[draw=simtblue!70!black, thick] (\sx*1.9,0) rectangle (\sx*1.9+1.9,0.62);
+    \node[note] at (\sx*1.9+0.95,-0.3) {sector \sx};
+  }
+  \node[lbl, anchor=west] at (0,1.3)
+    {contiguous access, base misaligned by $\delta=3$ elements};
+  \draw[brace] (0,1.0) -- (9.5,1.0);
+  \node[note, anchor=west] at (0,-0.85)
+    {$n_{\text{txn}}=5$, fetched $=160$\,B, used $=128$\,B,
+     $E=128/160=80\%$ (derived)};
+\end{tikzpicture}
+\caption[A misalignment of three elements, twelve bytes, forces the warp's 128-byte payload to\,\ldots]{A misalignment of three elements, twelve bytes, forces the warp's
+128-byte payload to straddle five sectors instead of four and costs a fifth of
+the delivered bandwidth. The reader should conclude that alignment is not a
+micro-optimisation: it is the difference between the lower bound of
+\cref{eq:ch6-txn} and a fixed 25 per cent surcharge on every access in the
+kernel.}
+\label{fig:ch6-misaligned}
+\end{figure}
+
+\begin{table}[tb]
+\centering
+\caption[All five access patterns are the same formula, \cref{eq:ch6-efficiency}, evaluated at\,\ldots]{All five access patterns are the same formula,
+\cref{eq:ch6-efficiency}, evaluated at different address sets; the reader
+should conclude that there is a hard floor at $E=s/G=12.5\%$ for four-byte
+elements, reached at stride eight, beyond which further scattering costs
+nothing extra because every lane already owns a sector.}
+\label{tab:ch6-txn-patterns}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Pattern ($W=32$, $s=4$\,B, $G=32$\,B)} & $n_{\text{txn}}$ &
+\textbf{Fetched} & \textbf{Used} & $E$ \\
+\midrule
+Contiguous, aligned                & 4  & 128\,B  & 128\,B & 100\,\% \\
+Contiguous, misaligned by 3 words  & 5  & 160\,B  & 128\,B & 80\,\% \\
+Stride 2                           & 8  & 256\,B  & 128\,B & 50\,\% \\
+Stride 4                           & 16 & 512\,B  & 128\,B & 25\,\% \\
+Stride 8                           & 32 & 1024\,B & 128\,B & 12.5\,\% \\
+Stride $\ge 8$, or fully scattered & 32 & 1024\,B & 128\,B & 12.5\,\% \\
+Broadcast, all lanes one address   & 1  & 32\,B   & 4\,B distinct & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={stride $k$ (elements)},
+  ylabel={derived efficiency $E$ (\%)},
+  xmin=0.5, xmax=16.5, ymin=0, ymax=105,
+  xtick={1,2,4,6,8,10,12,14,16},
+  legend pos=north east
+]
+\addplot[simtblue, mark=*, mark size=1.4pt] coordinates {
+  (1,100) (2,50) (3,33.3) (4,25) (5,25) (6,25) (8,25) (10,25) (12,25) (16,25)};
+\addlegendentry{$s=8$\,B (\code{double})}
+\addplot[simtgreen, mark=square*, mark size=1.4pt] coordinates {
+  (1,100) (2,50) (3,33.3) (4,25) (5,20) (6,16.7) (7,14.3) (8,12.5)
+  (10,12.5) (12,12.5) (16,12.5)};
+\addlegendentry{$s=4$\,B (\code{float})}
+\addplot[simtred, mark=triangle*, mark size=1.8pt] coordinates {
+  (1,100) (2,50) (3,33.3) (4,25) (5,20) (6,16.7) (8,12.5) (10,10)
+  (12,8.3) (16,6.25)};
+\addlegendentry{$s=2$\,B (\code{half})}
+\end{axis}
+\end{tikzpicture}
+\caption[Derived bandwidth efficiency against stride, from \cref{eq:ch6-stride,eq:ch6-efficiency}\,\ldots]{Derived bandwidth efficiency against stride, from
+\cref{eq:ch6-stride,eq:ch6-efficiency}; no measurement is involved. All three
+curves follow $E=1/k$ until they saturate at $E=s/G$, and the saturation knee
+moves left as the element grows, so a strided \code{double} access reaches its
+floor at stride four while a strided \code{half} access keeps degrading until
+stride sixteen. The reader should conclude that small elements are punished
+over a wider range of strides, not that they are cheaper.}
+\label{fig:ch6-efficiency-stride}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  symbolic x coords={aligned,misaligned,stride 2,stride 4,AoS 24\,B,
+                     stride $\ge$8},
+  xtick=data,
+  x tick label style={rotate=25, anchor=east, font=\sffamily\scriptsize},
+  ylabel={derived traffic multiplier $1/E$},
+  ymin=0, ymax=9,
+  bar width=13pt,
+  nodes near coords,
+  every node near coord/.append style={font=\sffamily\tiny, color=simtgray!30!black}
+]
+\addplot[fill=simtblue!35, draw=simtblue!70!black] coordinates {
+  (aligned,1) (misaligned,1.25) (stride 2,2) (stride 4,4) (AoS 24\,B,6)
+  (stride $\ge$8,8)};
+\end{axis}
+\end{tikzpicture}
+\caption[The same information as \cref{tab:ch6-txn-patterns} expressed as the factor by which each\,\ldots]{The same information as \cref{tab:ch6-txn-patterns} expressed as the
+factor by which each pattern inflates off-chip traffic, all derived from
+\cref{eq:ch6-efficiency}. The reader should conclude that the dynamic range
+between the best and worst four-byte access is a factor of eight, and that the
+array-of-structures layout of \cref{sec:ch6-aos} sits three quarters of the way
+along it without the programmer having written a single strided index.}
+\label{fig:ch6-traffic-multiplier}
+\end{figure}
+
+\subsection{Why this is \bca{11.1.8} and not something new}
+
+A conventional cache fetches a block larger than the requested word because
+the next request is likely to be nearby in address space. The bet is over
+\emph{time}: request $t+1$ will reuse the block fetched at time $t$. A GPU
+fetches a sector larger than the requested word for exactly the same reason,
+but the bet is over \emph{lanes}: lane $i+1$ of the same instruction will reuse
+the sector fetched for lane $i$. Coalescing hardware is the machinery that
+cashes that bet immediately instead of waiting for a subsequent instruction. A
+warp with poor spatial locality across its lanes loses the bet thirty-two times
+per instruction, which is why the penalty is an $8\times$ traffic multiplier
+and not the modest one a CPU pays for a cache miss on a pointer chase. The
+mechanism is unchanged from the textbook; only the arrival rate of the
+addresses is different.
+
+\section{The array-of-structures trap}
+\label{sec:ch6-aos}
+
+The commonest way to lose the bet is a data-structure choice made before any
+GPU code is written. Consider a particle simulation with six floats per
+particle, laid out as an array of structures. A kernel that advances position
+from velocity touches two of the six fields, and \cref{lst:ch6-aos} shows the
+natural code.
+
+\begin{lstlisting}[float=tb, caption={An array-of-structures layout. Lane $i$
+and lane $i+1$ read addresses 24 bytes apart, so consecutive lanes almost never
+share a sector, and the coalescing hardware has nothing to coalesce.},
+label={lst:ch6-aos}]
+struct Particle { float x, y, z, vx, vy, vz; };   // 24 bytes
+
+__global__ void driftAoS(Particle *p, float dt, int n)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    // byte stride between adjacent lanes is sizeof(Particle) = 24
+    p[i].x += dt * p[i].vx;
+    p[i].y += dt * p[i].vy;
+    p[i].z += dt * p[i].vz;
+  }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[float=tb, caption={The structure-of-arrays transposition of
+\cref{lst:ch6-aos}. Each field is now a separate contiguous array, the byte
+stride between adjacent lanes is four, and every one of the six accesses hits
+the aligned contiguous case of \cref{tab:ch6-txn-patterns}.},
+label={lst:ch6-soa}]
+struct ParticleSoA { float *x, *y, *z, *vx, *vy, *vz; };
+
+__global__ void driftSoA(ParticleSoA p, float dt, int n)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    // byte stride between adjacent lanes is sizeof(float) = 4
+    p.x[i] += dt * p.vx[i];
+    p.y[i] += dt * p.vy[i];
+    p.z[i] += dt * p.vz[i];
+  }
+}
+\end{lstlisting}
+
+Apply \cref{eq:ch6-stride} with a byte stride of $24$. The warp's addresses for
+the \code{x} field alone span $32 \times 24 = 768$ bytes, so
+$n_{\text{txn}} = \lceil 768/32 \rceil = 24$ sectors are fetched to deliver
+$128$ useful bytes, and $E = 128/768 = 16.7\%$. The structure-of-arrays version
+fetches four sectors for the same payload, so the layout change removes
+$24 - 4 = 20$ transactions per field access, a factor of six. That factor is
+not a coincidence: it is $\text{sizeof(struct)}/s = 24/4$, the fraction of each
+struct the warp actually wanted.
+
+\Cref{tab:ch6-aos-soa} tabulates the arithmetic, and it contains one result
+worth pausing on. Padding \code{Particle} to $32$ bytes, which a programmer
+might do believing that power-of-two alignment helps, makes the situation
+\emph{worse}: the stride becomes exactly one sector, every lane lands in a
+private sector, and $E$ falls from $16.7\%$ to the floor of $12.5\%$. The
+counterintuitive result follows directly from \cref{eq:ch6-stride} and is a
+good check that the model is being applied rather than recited.
+
+A second qualification: the AoS kernel in \cref{lst:ch6-aos} touches all six
+fields, so the 24 sectors it fetches are eventually all consumed, and its
+efficiency is $768/768 = 100\%$ if the L1 retains them across the three
+statements. The trap is real but conditional; it bites hardest when a kernel
+touches one field of a wide structure, which is the common case in a
+force-computation or a filter pass. \Cref{fig:ch6-aos-soa} draws both layouts
+against the sector grid so the reader can see which cells the single-field
+access consumes.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % AoS: 5 particles of 6 fields, each field 0.42 wide
+  \node[lbl, anchor=west] at (0,1.35) {Array of structures: lane $i$ wants only
+    the shaded cell of particle $i$};
+  \foreach \pp in {0,...,4} {
+    \foreach \ff in {0,...,5} {
+      \ifnum\ff=0
+        \draw[fill=simtgreen!30, draw=simtgreen!70!black]
+          (\pp*2.52+\ff*0.42, 0.55) rectangle ++(0.42,0.55);
+      \else
+        \draw[fill=simtred!18, draw=simtred!60!black]
+          (\pp*2.52+\ff*0.42, 0.55) rectangle ++(0.42,0.55);
+      \fi
+    }
+    \node[note] at (\pp*2.52+1.26, 0.38) {particle \pp\ (24\,B)};
+  }
+  \foreach \sx in {0,...,3} {
+    \draw[draw=simtblue!70!black, thick] (\sx*3.15,0.55) rectangle ++(3.15,0.55);
+  }
+  \node[note, anchor=west] at (0,-0.05)
+    {thick outlines: 32-byte sectors. Four of every 24 bytes are wanted.};
+
+  \node[lbl, anchor=west] at (0,-0.85) {Structure of arrays: the same lanes
+    read one contiguous run};
+  \foreach \ii in {0,...,29} {
+    \draw[fill=simtgreen!30, draw=simtgreen!70!black]
+      (\ii*0.42, -1.75) rectangle ++(0.42,0.55);
+  }
+  \foreach \sx in {0,...,3} {
+    \draw[draw=simtblue!70!black, thick] (\sx*3.15,-1.75) rectangle ++(3.15,0.55);
+  }
+  \node[note, anchor=west] at (0,-2.05)
+    {\code{x[0..29]} shown; every byte of every sector is consumed.};
+\end{tikzpicture}
+\caption[The same 32 lanes reading the same logical field under two layouts]{The same 32 lanes reading the same logical field under two layouts.
+Under the array of structures the wanted bytes are one sixth of what crosses
+the interconnect, and the discarded five sixths are shaded red; under the
+structure of arrays the sectors are saturated. The reader should conclude that
+coalescing is decided by the data structure, before a single line of kernel
+code is written.}
+\label{fig:ch6-aos-soa}
+\end{figure}
+
+\begin{table}[tb]
+\centering
+\caption[Derived traffic for one warp-wide read of a single field\,\ldots]{Derived traffic for one warp-wide read of a single field, using
+\cref{eq:ch6-stride,eq:ch6-efficiency}. The reader should conclude both the
+expected result, that structure-of-arrays is six times cheaper here, and the
+unexpected one, that padding the structure to a power of two makes the array of
+structures worse rather than better.}
+\label{tab:ch6-aos-soa}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Layout} & \textbf{Byte stride} & $n_{\text{txn}}$ &
+\textbf{Fetched} & $E$ \\
+\midrule
+AoS, 24-byte struct            & 24 & 24 & 768\,B  & 16.7\,\% \\
+AoS, padded to 32 bytes        & 32 & 32 & 1024\,B & 12.5\,\% \\
+AoS, 8-byte struct (two fields)&  8 &  8 & 256\,B  & 50.0\,\% \\
+SoA, one array per field       &  4 &  4 & 128\,B  & 100\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Shared memory as a programmer-managed cache}
+\label{sec:ch6-shared}
+
+Coalescing decides what a single instruction costs. It cannot, by itself, stop
+the same bytes being fetched repeatedly by different warps, and that is the job
+of the on-chip scratchpad. The argument of this section is that shared memory
+is a cache in every respect except who decides its policy.
+
+A hardware cache makes three decisions automatically: what to admit, what to
+evict, and where in the array a line may sit. Shared memory delegates the first
+two to the programmer and eliminates the third. What the programmer gains is
+substantial and is worth stating precisely. Residency is guaranteed: a value
+written to shared memory is still there at the next barrier, with no
+possibility that an unrelated array has evicted it. There are therefore no
+conflict misses caused by data the kernel does not care about, which is the
+failure mode that makes cache behaviour hard to reason about on a CPU. And the
+latency is known and short --- about $19$ cycles on a V100
+\citep{jia2018volta} --- with no distribution over hit and miss cases, so a
+software pipeline can be scheduled against it.
+
+What the programmer takes on is equally substantial. The tiling schedule must
+be written by hand: which sub-block of the input is staged, in what order, and
+with what loop structure. The barrier discipline must be correct, because a
+\code{\_\_syncthreads()} that is missing produces a race and one that is
+misplaced inside divergent control flow is undefined
+\citep{nvidia_cuda_guide}; \cref{ch:divergence} discussed what independent
+thread scheduling did and did not change about that. And the capacity is a
+first-class occupancy resource. \Cref{fig:ch6-smem-occupancy} makes the
+trade-off concrete: on a 96\,KiB budget, a block that claims $48$\,KiB permits
+two resident blocks per \sm{}, and if the block is 256 threads that is 16
+resident warps against an architectural maximum of 64. The scratchpad and the
+warp population are drawn from the same pool, exactly as the register file and
+the warp population are in \cref{ch:sm}.
+
+\begin{table}[tb]
+\centering
+\caption[The same array under two management policies]{The same array under two management policies. Reading the rows in
+order, the reader should conclude that shared memory is not a different kind of
+storage from L1 but the same storage with three policy decisions transferred
+from hardware to source code, which is why every cache-tuning technique in
+\bca{11.2} has a scratchpad analogue.}
+\label{tab:ch6-cache-vs-scratchpad}
+\small
+\begin{tabular}{@{}p{0.24\linewidth}p{0.33\linewidth}p{0.33\linewidth}@{}}
+\toprule
+\textbf{Policy} & \textbf{Hardware L1} & \textbf{Shared memory} \\
+\midrule
+Admission      & every miss allocates            & explicit store by a thread \\
+Replacement    & hardware, approximately LRU     & the loop structure; a tile
+                                                   is overwritten when the
+                                                   programmer says so \\
+Placement      & set index from the address      & explicit array index \\
+Residency      & not guaranteed                  & guaranteed until overwritten \\
+Interference   & unrelated arrays can evict      & none; the allocation is
+                                                   private to the block \\
+Latency        & hit or miss distribution        & fixed, $\sim$19 cycles on
+                                                   V100 \citep{jia2018volta} \\
+Failure mode   & conflict miss (set pressure)    & bank conflict (bank
+                                                   pressure) \\
+Cost accounting& invisible                       & subtracted from the
+                                                   occupancy budget \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  symbolic x coords={8,16,24,32,48,96},
+  xtick=data,
+  xlabel={\smem{} claimed per block (KiB)},
+  ylabel={resident warps per \sm{}},
+  ymin=0, ymax=76,
+  bar width=14pt,
+  nodes near coords,
+  every node near coord/.append style={font=\sffamily\tiny,
+    color=simtgray!30!black},
+  extra y ticks={64},
+  extra y tick labels={},
+  extra y tick style={grid=major, grid style={simtred, dashed, semithick}}
+]
+\addplot[fill=simtblue!35, draw=simtblue!70!black] coordinates {
+  (8,64) (16,48) (24,32) (32,24) (48,16) (96,8)};
+\node[note, anchor=north east, text=simtred] at (rel axis cs:0.99,0.98)
+  {architectural maximum, 64 warps};
+\end{axis}
+\end{tikzpicture}
+\caption[Resident warps per \sm{} against shared-memory footprint, derived for a 96\,KiB budget and\,\ldots]{Resident warps per \sm{} against shared-memory footprint, derived for
+a 96\,KiB budget and 256-thread blocks as
+$\min(64,\ 8 \lfloor 96/S \rfloor)$. Only the smallest tile reaches the
+architectural ceiling; every kilobyte of scratchpad beyond that is bought with
+latency-hiding capacity, which is the same trade the register file forces in
+\cref{ch:sm}.}
+\label{fig:ch6-smem-occupancy}
+\end{figure}
+
+\subsection{The shared-memory model of \texorpdfstring{\bca{12.2.2}}{12.2.2},
+one block wide}
+
+\bca{12.2.2} contrasts two ways for parallel tasks to communicate: shared
+memory, where participants read and write a common address space and
+synchronise explicitly, and message passing, where communication and
+synchronisation are the same act. A CUDA thread block is a textbook instance of
+the first. The shared array is the common address space, and
+\code{\_\_syncthreads()} is the explicit synchronisation that the model
+requires; a barrier plus a shared array is, at block scope, a complete
+communication primitive. That framing is useful because it predicts the
+failure modes. Shared-memory communication fails by race and by deadlock, not
+by lost message, and both failures duly appear in CUDA: the race when a barrier
+is omitted, and the deadlock when a barrier is executed by some threads of a
+block and not others. It also predicts the scope limit. There is no barrier
+across blocks, so the shared-memory model is available only within a block;
+between blocks the programmer is back to the global address space and the
+weaker guarantees that \cref{ch:cuda} sets out. \Cref{fig:ch6-tiling} draws
+the schedule that this communication primitive is almost always used to
+express, and \cref{lst:ch6-tile-skeleton} gives it in source form so that the
+three delegated policy decisions of \cref{tab:ch6-cache-vs-scratchpad} can be
+pointed at individually.
+
+\begin{lstlisting}[float=tb, caption={The tile skeleton, with the three
+decisions a hardware cache would have made annotated. Admission is line 8,
+placement is the index expression on line 8, and replacement is the barrier on
+line 15 that licenses the next iteration to overwrite the tile. Nothing else in
+this loop is GPU-specific.},
+label={lst:ch6-tile-skeleton}]
+__global__ void tiledConsumer(const float *g, float *out, int n)
+{
+  __shared__ float tile[32][33];        // capacity: charged against occupancy
+
+  float acc = 0.0f;
+  for (int t = 0; t < n; t += 32) {
+
+    // ADMISSION + PLACEMENT: the programmer names the bytes and the slot
+    tile[threadIdx.y][threadIdx.x] = g[(t + threadIdx.y) * n + threadIdx.x];
+    __syncthreads();                    // publish
+
+    for (int k = 0; k < 32; ++k)        // reuse: each element read 32 times
+      acc += tile[k][threadIdx.x];
+
+    // REPLACEMENT: this barrier is the eviction decision
+    __syncthreads();
+  }
+  out[blockIdx.x * 32 + threadIdx.x] = acc;
+}
+\end{lstlisting}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.92, transform shape]
+  \node[hdr] at (0,2.5) {phase 1: cooperative load};
+  \node[hdr] at (5.2,2.5) {barrier};
+  \node[hdr] at (9.0,2.5) {phase 2: compute from \smem{}};
+
+  \node[memblk, minimum width=2.4cm, minimum height=1.5cm] (gm) at (0,1.0)
+    {global tile\\(coalesced read)};
+  \node[memblk, draw=simtblue, minimum width=2.4cm, minimum height=1.5cm]
+    (sm1) at (0,-1.0) {\smem{} tile};
+  \draw[dataflow] (gm.south) -- node[note, right] {one sector per 8 lanes}
+    (sm1.north);
+
+  \node[ctrlblk, minimum width=1.4cm, minimum height=3.4cm] (bar) at (5.2,0)
+    {\code{\_\_syncthreads()}};
+  \draw[ctrlflow] (sm1.east) -- (bar.west);
+
+  \node[memblk, draw=simtblue, minimum width=2.2cm, minimum height=1.4cm]
+    (sm2) at (9.0,0.7) {\smem{} tile};
+  \node[alublk, minimum width=2.2cm, minimum height=1.4cm] (alu) at (9.0,-1.3)
+    {FFMA lanes};
+  \draw[ctrlflow] (bar.east) -- (sm2.west);
+  \draw[dataflow] (sm2.south) -- node[note, right] {reused $B_K$ times} (alu.north);
+
+  \node[note, text width=10.5cm, align=left] at (4.8,-2.7)
+    {The programmer supplies what a hardware cache would decide: which tile to
+     admit (phase 1), when it may be overwritten (the next barrier), and where
+     in the array it sits (the index expression).};
+\end{tikzpicture}
+\caption[The canonical two-phase tile schedule, which is what a barrier plus a shared array is used\,\ldots]{The canonical two-phase tile schedule, which is what a barrier plus a
+shared array is used to express. The reader should conclude that the loop
+around this diagram is the replacement policy: a tile lives exactly from the
+barrier that publishes it to the barrier that permits it to be overwritten, and
+the reuse factor achieved is decided by the programmer's choice of $B_K$, not by
+any hardware heuristic.}
+\label{fig:ch6-tiling}
+\end{figure}
+
+\section{Banks and conflicts}
+\label{sec:ch6-banks}
+
+Guaranteed residency is bought at the price of a new hazard. Shared memory is
+built from 32 banks, each of which can service one 32-bit word per cycle, and
+successive 32-bit words map to successive banks: word $w$ lives in bank
+$w \bmod 32$ \citep{nvidia_cuda_guide}. The peak is therefore 32 words per
+cycle per \sm{}, which on a V100 at $1.38$\,GHz is a derived
+$32 \times 4\,\text{B} \times 1.38 \times 10^{9} = 176.6$\,\gbs{} per \sm{},
+and $80 \times 176.6\,\gbs{} = 14.1$\,\tbs{} across the chip, about
+$15.7\times$ the 900\,\gbs{} of HBM2. That ratio is the reason the scratchpad
+exists. \Cref{fig:ch6-bank-organisation} draws the mapping itself, which is the
+only fact one needs in order to derive everything that follows.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.95, transform shape]
+  \foreach \ii in {0,...,35} {
+    \pgfmathtruncatemacro{\bk}{mod(\ii,32)}
+    \ifnum\bk=0
+      \node[hotcell, minimum width=3.4mm, minimum height=6mm, inner sep=0pt]
+        at (\ii*0.35,0) {\bk};
+    \else
+      \node[memcell, minimum width=3.4mm, minimum height=6mm, inner sep=0pt]
+        at (\ii*0.35,0) {\bk};
+    \fi
+  }
+  \foreach \ii in {0,4,8,12,16,20,24,28,32} {
+    \node[note] at (\ii*0.35,0.52) {\ii};
+  }
+  \node[note, anchor=east] at (-0.35,0.52) {word};
+  \node[note, anchor=east] at (-0.35,0) {bank};
+  \draw[brace] (-0.18,-0.42) -- (10.95,-0.42);
+  \node[note] at (5.4,-0.78) {one full sweep of the 32 banks};
+  \node[note, anchor=west, text width=12.2cm, align=left] at (-1.0,-1.55)
+    {Words 0 and 32 share bank 0, shaded red. A warp whose lane addresses
+     differ by a multiple of 32 words therefore queues entirely at one bank,
+     which is the mechanism behind every conflict in
+     \cref{tab:ch6-bank-conflicts}.};
+\end{tikzpicture}
+\caption[The word-to-bank mapping of shared memory: word $w$ lives in bank $w \bmod 32$, so the bank\,\ldots]{The word-to-bank mapping of shared memory: word $w$ lives in bank
+$w \bmod 32$, so the bank index simply cycles with period 32
+\citep{nvidia_cuda_guide}. The reader should conclude that bank conflicts are
+a modular-arithmetic property of the index expression alone, computable from
+the source code without reference to any runtime state.}
+\label{fig:ch6-bank-organisation}
+\end{figure}
+
+The peak is attainable only if the warp's 32 word indices hit 32 distinct
+banks. If $d$ lanes request different words from the same bank, the access
+serialises into $d$ cycles. We call $d$ the conflict degree, and for a warp
+whose lane $i$ accesses word $w_i = ki + c$ with a constant $c$, the banks used
+are $ki + c \bmod 32$, whose image has $32/\gcd(k,32)$ distinct values, each
+hit equally often. Hence
+\begin{equation}
+  d(k) = \gcd(k, 32), \qquad
+  \text{effective bandwidth} = \frac{1}{d(k)} \times \text{peak}.
+  \label{eq:ch6-conflict}
+\end{equation}
+\Cref{eq:ch6-conflict} is derived and does the work of the whole section.
+Odd strides are conflict-free for any odd $k$, because $\gcd(\text{odd},32)=1$;
+stride two costs a factor of two; stride 32 costs a factor of 32, the worst
+case the hardware admits. Two special cases sit outside the formula. If all
+lanes read the \emph{same} word the hardware broadcasts it in a single cycle,
+so a uniform read is free rather than 32-way conflicted
+\citep{nvidia_cuda_guide}; and if 32 lanes read four consecutive bytes each
+within eight words, the sub-word accesses are multicast from the words that
+contain them and do not serialise.
+
+\Cref{fig:ch6-conflict-stride} plots \cref{eq:ch6-conflict} over every stride a
+32-lane access can have, and the shape of the plot is the practical advice:
+half of all strides are entirely conflict-free because half of all integers are
+odd, and the damage is concentrated on the powers of two, which are exactly the
+strides that natural array dimensions produce.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  xlabel={word stride $k$ within the warp},
+  ylabel={derived effective bandwidth (\% of peak)},
+  xmin=0, xmax=33, ymin=0, ymax=110,
+  xtick={1,4,8,12,16,20,24,28,32},
+  bar width=5.5pt
+]
+\addplot[fill=simtblue!35, draw=simtblue!70!black] coordinates {
+  (1,100) (2,50) (3,100) (4,25) (5,100) (6,50) (7,100) (8,12.5)
+  (9,100) (10,50) (11,100) (12,25) (13,100) (14,50) (15,100) (16,6.25)
+  (17,100) (18,50) (19,100) (20,25) (21,100) (22,50) (23,100) (24,12.5)
+  (25,100) (26,50) (27,100) (28,25) (29,100) (30,50) (31,100) (32,3.125)};
+\end{axis}
+\end{tikzpicture}
+\caption[Effective shared-memory bandwidth against stride, derived as $1/\gcd(k,32)$\,\ldots]{Effective shared-memory bandwidth against stride, derived as
+$1/\gcd(k,32)$ from \cref{eq:ch6-conflict}. The reader should conclude that
+conflicts are not a gradual degradation but a number-theoretic one: every odd
+stride is free, and the cost is confined to strides sharing a factor with 32,
+with stride 32 --- the pitch of an unpadded square tile --- as the unique worst
+case.}
+\label{fig:ch6-conflict-stride}
+\end{figure}
+
+\subsection{Why a 32-wide tile is the worst case, and why padding fixes it}
+
+Declare \code{\_\_shared\_\_ float tile[32][32]} and have lane $i$ read
+\code{tile[i][c]} for a fixed column $c$. The word index is $32i + c$, so the
+bank is $(32i + c) \bmod 32 = c$ for every lane: all 32 lanes queue at one
+bank, $d = 32$, and the read costs 32 cycles instead of one. This is the
+scratchpad's exact analogue of a direct-mapped cache in which a stride equal to
+the cache size maps every element of a column to one set, and it has the same
+fix.
+
+Declare \code{tile[32][33]} instead. The word index becomes $33i + c$, so the
+bank is $(33i + c) \bmod 32 = (i + c) \bmod 32$, which takes 32 distinct values
+as $i$ runs over the warp. By \cref{eq:ch6-conflict}, $d = \gcd(33,32) = 1$.
+One extra element per row, $128$ bytes for the whole tile, converts the worst
+case into the best case. \Cref{fig:ch6-bank-conflict,fig:ch6-bank-padded}
+draw the two bank maps, and the mechanism is worth stating in words because it
+generalises: adding one to a row pitch that shares a factor with the bank count
+makes the pitch coprime with it, and coprimality is exactly the condition
+$\gcd(k,32)=1$ under which \cref{eq:ch6-conflict} returns one.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \node[hdr, anchor=west] at (-1.4,0.75) {\code{tile[32][32]}: bank of element
+    $(r,c)$ is $(32r+c) \bmod 32 = c$};
+  \foreach \rr in {0,...,6} {
+    \node[note, anchor=east] at (-0.45,-\rr*0.64) {row \rr};
+    \foreach \cc in {0,...,7} {
+      \pgfmathtruncatemacro{\bk}{mod(32*\rr+\cc,32)}
+      \ifnum\cc=0
+        \node[hotcell, minimum size=7.6mm] at (\cc*0.8,-\rr*0.64) {\bk};
+      \else
+        \node[memcell, minimum size=7.6mm] at (\cc*0.8,-\rr*0.64) {\bk};
+      \fi
+    }
+  }
+  \node[note, anchor=west] at (-1.4,-4.85)
+    {Column 0 highlighted: 32 lanes, one bank, $d=\gcd(32,32)=32$, effective
+     bandwidth $1/32$ of peak (derived). Columns 8--31 omitted.};
+\end{tikzpicture}
+\caption[Bank indices for an unpadded 32-wide tile]{Bank indices for an unpadded 32-wide tile. Every element of a column
+carries the same bank number, so a warp reading a column serialises into 32
+bank cycles; the reader should conclude that the pathology is caused by the row
+pitch sharing a factor with the bank count, not by the column access itself.}
+\label{fig:ch6-bank-conflict}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \node[hdr, anchor=west] at (-1.4,0.75) {\code{tile[32][33]}: bank of element
+    $(r,c)$ is $(33r+c) \bmod 32 = (r+c) \bmod 32$};
+  \foreach \rr in {0,...,6} {
+    \node[note, anchor=east] at (-0.45,-\rr*0.64) {row \rr};
+    \foreach \cc in {0,...,7} {
+      \pgfmathtruncatemacro{\bk}{mod(33*\rr+\cc,32)}
+      \ifnum\cc=0
+        \node[activecell, minimum size=7.6mm] at (\cc*0.8,-\rr*0.64) {\bk};
+      \else
+        \node[memcell, minimum size=7.6mm] at (\cc*0.8,-\rr*0.64) {\bk};
+      \fi
+    }
+  }
+  \node[note, anchor=west] at (-1.4,-4.85)
+    {Column 0 highlighted: banks 0, 1, 2, \dots, all distinct,
+     $d=\gcd(33,32)=1$, full bandwidth (derived). Cost of the fix: 128 bytes
+     per tile.};
+\end{tikzpicture}
+\caption[The same tile with one padding element added to each row]{The same tile with one padding element added to each row. The bank
+index now advances by one down the column, so the 32 lanes of a column read
+land in 32 distinct banks and the access completes in a single cycle. The
+reader should conclude that the padding trick is an arithmetic statement about
+coprimality, not a piece of folklore.}
+\label{fig:ch6-bank-padded}
+\end{figure}
+
+\begin{table}[tb]
+\centering
+\caption[Conflict degree and derived effective shared-memory bandwidth for the patterns a tiled\,\ldots]{Conflict degree and derived effective shared-memory bandwidth for the
+patterns a tiled kernel actually generates, all obtained from
+\cref{eq:ch6-conflict}. The reader should conclude that only strides sharing a
+factor with 32 are dangerous, which is why odd row pitches are the standard
+defence.}
+\label{tab:ch6-bank-conflicts}
+\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Access by lane $i$} & \textbf{Word index} & $d=\gcd(k,32)$ &
+\textbf{Cycles} & \textbf{Effective bandwidth} \\
+\midrule
+Unit stride (row of a tile)   & $i$      & 1  & 1  & 176.6\,\gbs{} per \sm{} \\
+Stride 2                      & $2i$     & 2  & 2  & 88.3\,\gbs{} \\
+Stride 3                      & $3i$     & 1  & 1  & 176.6\,\gbs{} \\
+Stride 4                      & $4i$     & 4  & 4  & 44.2\,\gbs{} \\
+Stride 8                      & $8i$     & 8  & 8  & 22.1\,\gbs{} \\
+Column of \code{tile[32][32]} & $32i+c$  & 32 & 32 & 5.5\,\gbs{} \\
+Column of \code{tile[32][33]} & $33i+c$  & 1  & 1  & 176.6\,\gbs{} \\
+Broadcast (all lanes)         & $c$      & 1  & 1  & one word, broadcast \\
+Byte access within a word     & $\lfloor i/4 \rfloor$ & 1 & 1 & multicast \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{A worked case study: matrix transpose}
+\label{sec:ch6-transpose}
+
+Transpose is the smallest kernel that exercises everything above. It does no
+arithmetic at all, so its runtime is entirely a memory-system story, and it has
+the useful property that a coalesced read forces a scattered write and vice
+versa. \Cref{fig:ch6-transpose-pattern} shows why that is unavoidable in the
+naive formulation. Three versions suffice.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.94, transform shape]
+  \node[hdr] at (1.75,0.9) {input: warp reads a row};
+  \foreach \rr in {0,...,6} {
+    \foreach \cc in {0,...,6} {
+      \ifnum\rr=0
+        \node[activecell, minimum size=5.0mm] at (\cc*0.52,-\rr*0.52) {};
+      \else
+        \node[cell, minimum size=5.0mm] at (\cc*0.52,-\rr*0.52) {};
+      \fi
+    }
+  }
+  \node[note, text width=4.0cm] at (1.6,-4.1)
+    {contiguous: 4 sectors, $E=100\%$};
+
+  \draw[flow] (4.1,-1.6) -- node[note, above] {\code{out[x*n+y]}} (6.1,-1.6);
+
+  \node[hdr] at (8.5,0.9) {output: the same warp writes a column};
+  \foreach \rr in {0,...,6} {
+    \foreach \cc in {0,...,6} {
+      \ifnum\cc=0
+        \node[hotcell, minimum size=5.0mm] at (7.0+\cc*0.52,-\rr*0.52) {};
+      \else
+        \node[cell, minimum size=5.0mm] at (7.0+\cc*0.52,-\rr*0.52) {};
+      \fi
+    }
+  }
+  \node[note, text width=4.6cm] at (8.6,-4.1)
+    {byte stride $4n$: 32 sectors, $E=12.5\%$};
+\end{tikzpicture}
+\caption[Transposition maps a row onto a column, so a warp that reads contiguously must write with a\,\ldots]{Transposition maps a row onto a column, so a warp that reads
+contiguously must write with a stride equal to the matrix pitch. The reader
+should conclude that no reindexing of the naive kernel can fix this, because
+the two constraints are contradictory in global memory; the only escape is to
+break the dependency with an intermediate buffer, which is what the scratchpad
+provides.}
+\label{fig:ch6-transpose-pattern}
+\end{figure}
+
+\begin{lstlisting}[float=tb, caption={The naive transpose. The read index runs
+along \code{x}, which varies fastest within a warp, so reads are coalesced; the
+write index multiplies \code{x} by \code{n}, so consecutive lanes write
+addresses \code{4*n} bytes apart and every lane owns a sector.},
+label={lst:ch6-transpose-naive}]
+__global__ void transposeNaive(float *out, const float *in, int n)
+{
+  int x = blockIdx.x * 32 + threadIdx.x;
+  int y = blockIdx.y * 32 + threadIdx.y;
+
+  for (int j = 0; j < 32; j += 8)
+    out[x * n + (y + j)] = in[(y + j) * n + x];   // read: 4 sectors
+                                                  // write: 32 sectors
+}
+\end{lstlisting}
+
+\begin{lstlisting}[float=tb, caption={The staged transpose. Both global
+accesses are now contiguous because the transposition happens inside the
+scratchpad, but the column read on line 15 places all 32 lanes in one bank.},
+label={lst:ch6-transpose-shared}]
+__global__ void transposeShared(float *out, const float *in, int n)
+{
+  __shared__ float tile[32][32];        // 4 KiB, unpadded
+
+  int x = blockIdx.x * 32 + threadIdx.x;
+  int y = blockIdx.y * 32 + threadIdx.y;
+  for (int j = 0; j < 32; j += 8)
+    tile[threadIdx.y + j][threadIdx.x] = in[(y + j) * n + x];
+
+  __syncthreads();
+
+  x = blockIdx.y * 32 + threadIdx.x;    // re-index so the store coalesces
+  y = blockIdx.x * 32 + threadIdx.y;
+  for (int j = 0; j < 32; j += 8)
+    out[(y + j) * n + x] = tile[threadIdx.x][threadIdx.y + j];  // 32-way
+}
+\end{lstlisting}
+
+\begin{lstlisting}[float=tb, caption={The padded transpose, which differs from
+\cref{lst:ch6-transpose-shared} in one character. The row pitch of 33 is coprime
+with the bank count, so by \cref{eq:ch6-conflict} the column read completes in
+one cycle instead of 32.},
+label={lst:ch6-transpose-padded}]
+__global__ void transposePadded(float *out, const float *in, int n)
+{
+  __shared__ float tile[32][33];        // 4.125 KiB: one element of padding
+
+  int x = blockIdx.x * 32 + threadIdx.x;
+  int y = blockIdx.y * 32 + threadIdx.y;
+  for (int j = 0; j < 32; j += 8)
+    tile[threadIdx.y + j][threadIdx.x] = in[(y + j) * n + x];
+
+  __syncthreads();
+
+  x = blockIdx.y * 32 + threadIdx.x;
+  y = blockIdx.x * 32 + threadIdx.y;
+  for (int j = 0; j < 32; j += 8)
+    out[(y + j) * n + x] = tile[threadIdx.x][threadIdx.y + j];  // conflict-free
+}
+\end{lstlisting}
+
+\subsection{Counting the transactions}
+
+Fix one $32 \times 32$ tile of floats, $4096$ bytes, and take $n$ large enough
+that no cache retains anything between tiles. A $32 \times 8$ thread block runs
+each loop four times, so there are $8 \times 4 = 32$ warp-wide global reads and
+32 warp-wide global writes per tile, and likewise 32 shared writes and 32
+shared reads.
+
+For \cref{lst:ch6-transpose-naive}, each global read is the aligned contiguous
+case, four sectors, giving $32 \times 4 = 128$ read sectors; each global write
+has byte stride $4n \ge 32$, so it saturates at 32 sectors, giving
+$32 \times 32 = 1024$ write sectors. Total $1152$ sectors, that is
+$1152 \times 32 = 36{,}864$ bytes moved for a tile whose necessary traffic is
+$2 \times 4096 = 8192$ bytes. Efficiency $8192/36{,}864 = 22.2\%$.
+
+For \cref{lst:ch6-transpose-shared}, both ends are contiguous, so the count is
+$128 + 128 = 256$ sectors, exactly $8192$ bytes, $100\%$ efficient. The
+improvement over the naive version is $1152/256 = 4.5\times$ in global traffic.
+But the shared column read carries $d=32$, so the shared-memory phases cost
+$32 \times 1 + 32 \times 32 = 1056$ bank cycles per tile.
+
+For \cref{lst:ch6-transpose-padded}, the global counts are unchanged and the
+bank cycles fall to $32 \times 1 + 32 \times 1 = 64$, an improvement of
+$1056/64 = 16.5\times$ on the on-chip side. \Cref{tab:ch6-transpose} collects
+the arithmetic.
+
+\begin{table}[tb]
+\centering
+\caption[Derived cost of one $32\times32$ tile under the three transposes; no number here was\,\ldots]{Derived cost of one $32\times32$ tile under the three transposes; no
+number here was measured. The reader should conclude that the two optimisations
+are independent and act on different resources: staging through the scratchpad
+buys a $4.5\times$ reduction in off-chip traffic and buys nothing on chip,
+while padding buys a $16.5\times$ reduction in bank cycles and nothing off
+chip. Measured throughput for the closely related tiled GEMM appears in
+\cref{ch:sgemm}.}
+\label{tab:ch6-transpose}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Version} & \textbf{Read} & \textbf{Write} & \textbf{Bytes} &
+\textbf{DRAM $E$} & \textbf{Bank cycles} \\
+ & \textbf{sectors} & \textbf{sectors} & \textbf{moved} & & \textbf{per tile} \\
+\midrule
+Naive (\cref{lst:ch6-transpose-naive})            & 128 & 1024 & 36{,}864 & 22.2\,\% & 0 \\
+Staged (\cref{lst:ch6-transpose-shared})          & 128 & 128  & 8{,}192  & 100\,\%  & 1056 \\
+Padded (\cref{lst:ch6-transpose-padded})          & 128 & 128  & 8{,}192  & 100\,\%  & 64 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The analytical prediction is therefore that the staged version should be about
+$4.5\times$ faster than the naive one if the kernel is DRAM-bound, and that
+padding should recover most of the remainder. We deliberately do not report a
+measurement here. The measured ten-version study in \cref{ch:sgemm} exercises
+the same two mechanisms on a kernel with real arithmetic, where the
+interaction with occupancy and with the register file is visible; quoting a
+transpose number here would invite the reader to treat a model as a result.
+
+\section{Latency hiding is a bandwidth argument}
+\label{sec:ch6-little}
+
+\Cref{ch:second-processor} introduced Little's law as the reason a throughput
+machine exists at all. Applied to a memory system it says that the number of
+bytes that must be in flight to sustain a bandwidth $\peakbw$ against a latency
+$\tau$ is
+\begin{equation}
+  C = \peakbw \, \tau,
+  \label{eq:ch6-little}
+\end{equation}
+and dividing by the size of one request gives a required count of concurrent
+requests. This is the whole of the latency-hiding argument, and it explains why
+a high-bandwidth machine is harder to saturate than a low-bandwidth one, which
+is counterintuitive until \cref{eq:ch6-little} is written down.
+
+Take one illustrative pair of assumptions, stated so the reader can vary them:
+$\peakbw = 900$\,\gbs{}, a clock of $1.38$\,GHz, and a round-trip latency of
+$400$ cycles, which is the order of magnitude the microbenchmark studies report
+for a V100 DRAM access \citep{jia2018volta, mei2017memoryhierarchy}. Then
+$\tau = 400/1.38\times10^{9} = 290$\,ns and
+\[
+  C = 900\times10^{9} \times 290\times10^{-9} = 2.61\times10^{5}\ \text{bytes}
+  \approx 255\ \text{KiB}.
+\]
+A fully coalesced warp load moves $128$ bytes, so the machine needs
+$2.61\times10^{5}/128 = 2039$ warp-wide loads outstanding at all times, and
+spread over 80 \sm{}s that is $2039/80 = 25.5$ warps per \sm{}, each with one
+load in flight. Every one of those numbers is derived from the stated
+assumptions. Against Volta's architectural maximum of 64 resident warps per
+\sm{}, a required $25.5$ corresponds to $40\%$ occupancy, and multiplying out,
+$2039 \times 32 = 65{,}248$ individual lane requests must be in flight across
+the device at any instant. That is the number the resident warp population
+exists to supply, and it is the memory-system statement of the bargain this
+paper is about.
+
+\Cref{tab:ch6-little-sensitivity} repeats that derivation for four chips, using
+published bandwidths, clocks and \sm{} counts together with a stated latency
+assumption for each. The trend is the important output. The requirement climbs
+from a comfortable $40\%$ of the V100's warp slots to more than the H100 has,
+which means that on the newest chip in the table one outstanding coalesced load
+per warp cannot saturate HBM3 even at $100\%$ occupancy. Memory-level
+parallelism is not an optimisation on such a machine; it is a precondition.
+
+\begin{table}[tb]
+\centering
+\caption[Concurrency required to saturate off-chip bandwidth, derived from \cref{eq:ch6-little} on\,\ldots]{Concurrency required to saturate off-chip bandwidth, derived from
+\cref{eq:ch6-little} on published bandwidths, clocks and \sm{} counts
+\citep{nvidia_volta_whitepaper, nvidia_turing_whitepaper,
+nvidia_ampere_whitepaper, nvidia_hopper_whitepaper} together with the stated
+latency assumption. The reader should conclude that the burden has grown with
+every generation, and that on the H100 row the requirement exceeds the
+architectural warp limit, so a kernel issuing one load per warp cannot reach
+peak bandwidth however many warps are resident.}
+\label{tab:ch6-little-sensitivity}
+\footnotesize
+\begin{threeparttable}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Chip} & $\peakbw$ & \textbf{Clock} & \textbf{\sm{}s} &
+$\tau$ \textbf{assumed} & \textbf{Warps/\sm{}} & \textbf{Occupancy} \\
+ & (\gbs{}) & (GHz) & & (cycles)\tnote{a} & \textbf{needed} &
+ \textbf{needed}\tnote{b} \\
+\midrule
+V100 & 900  & 1.38  & 80  & 400 & 25.5 & 40\,\% of 64 \\
+T4   & 320  & 1.59  & 40  & 400 & 15.7 & 49\,\% of 32 \\
+A100 & 1555 & 1.41  & 108 & 500 & 39.9 & 62\,\% of 64 \\
+H100 & 3350 & 1.755 & 132 & 600 & 67.8 & 106\,\% of 64 \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item[a] An assumption, not a measurement. It is chosen to be the order of
+  magnitude the microbenchmark studies report for each generation
+  \citep{jia2018volta, jia2019turing, abdelkhalik2022ampere,
+  luo2024hopperbench}; the qualitative conclusion is insensitive to the exact
+  value, because the requirement is linear in $\tau$.
+\item[b] Against the architectural maximum resident warps per \sm{}: 64 on
+  Volta, Ampere and Hopper, and 32 on Turing \citep{nvidia_cuda_guide}.
+  Each warp is assumed to have exactly one 128-byte load in flight.
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+\Cref{fig:ch6-little} plots the requirement against latency. Two features
+matter. The line is linear in $\tau$, so a machine whose latency grows with
+each generation --- as the Hopper measurements suggest it has
+\citep{luo2024hopperbench} --- needs proportionally more concurrency merely to
+stand still. And the line crosses the 64-warp ceiling at about $1000$ cycles,
+which means that at that latency one outstanding request per warp is
+insufficient even at full occupancy.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={round-trip latency $\tau$ (cycles at 1.38\,GHz)},
+  ylabel={warps per \sm{} required},
+  xmin=100, xmax=1100, ymin=0, ymax=80,
+  legend pos=north west
+]
+\addplot[simtblue, domain=100:1100, samples=2]{0.0637*x};
+\addlegendentry{one 128\,B request per warp}
+\addplot[simtgreen, domain=100:1100, samples=2]{0.0637*x/4};
+\addlegendentry{four requests per warp (MLP $=4$)}
+\addplot[simtred, dashed, domain=100:1100, samples=2]{64};
+\addlegendentry{architectural maximum, 64 warps}
+\end{axis}
+\end{tikzpicture}
+\caption[Concurrency required to saturate 900\,\gbs{} on 80 \sm{}s, derived from \cref{eq:ch6-little}]{Concurrency required to saturate 900\,\gbs{} on 80 \sm{}s, derived
+from \cref{eq:ch6-little}. The reader should conclude that occupancy and
+memory-level parallelism are substitutes rather than independent goals: four
+outstanding requests per warp move the requirement from 25 warps to 6 at
+400 cycles, which is why the low-occupancy, heavily register-blocked kernels of
+\cref{ch:sm} can saturate the same memory system as a high-occupancy one.}
+\label{fig:ch6-little}
+\end{figure}
+
+\Cref{eq:ch6-little} constrains the product of warp count and per-warp
+concurrency, not either factor alone, and that is the escape route.
+Memory-level parallelism per thread --- issuing several independent loads
+before consuming any of them, typically by unrolling and by using vector types
+such as \code{float4} --- supplies the same $C$ with fewer warps. The green
+curve in \cref{fig:ch6-little} is the same physics at four requests per warp,
+and it explains the result that \citet{volkov2008benchmarking} first made
+explicit and that \citet{volkov2016thesis} developed at length: a kernel at
+$25\%$ occupancy with deep register blocking can outperform one at $100\%$
+occupancy with none, because it satisfies \cref{eq:ch6-little} through the
+other factor. \Cref{ch:sm} reported that result from the occupancy side; this
+is the same statement from the memory side.
+
+\section{What the memory system does not do for you}
+\label{sec:ch6-limits}
+
+An honest chapter has to say what is absent. Three things are, and
+\cref{tab:ch6-absent} names them together with whatever the GPU offers in
+their place.
+
+\begin{table}[tb]
+\centering
+\caption[Mechanisms a CPU programmer may expect and will not find, with the GPU substitute in each\,\ldots]{Mechanisms a CPU programmer may expect and will not find, with the GPU
+substitute in each case. The reader should conclude that none of the
+substitutes is automatic: every one of them has to be requested by the source
+program, which is why an access pattern that would merely be suboptimal on a
+CPU is a first-order performance defect here.}
+\label{tab:ch6-absent}
+\footnotesize
+\begin{tabular}{@{}p{0.20\linewidth}p{0.24\linewidth}p{0.26\linewidth}p{0.19\linewidth}@{}}
+\toprule
+\textbf{Absent} & \textbf{CPU equivalent} & \textbf{GPU substitute} &
+\textbf{Evidence} \\
+\midrule
+Stride prefetcher & Hardware stream and stride prefetch, speculative &
+  More resident warps; explicit asynchronous copy, programmed not predicted &
+  \citep{choquette2021a100, choquette2023hopper} \\
+\addlinespace
+Capacity for a working set & Megabytes of last-level cache per core &
+  Register file and scratchpad, both hand-allocated &
+  38\,B of L2 per thread, derived in \cref{sec:ch6-levels} \\
+\addlinespace
+Published address hash & Slice mapping documented or irrelevant &
+  None; the mapping is recovered chip by chip &
+  \citep{mei2017memoryhierarchy, abdelkhalik2022ampere} \\
+\addlinespace
+Uniform last-level latency & Broadly uniform shared cache &
+  None; the Hopper L2 halves differ measurably &
+  \citep{luo2024hopperbench, luo2025hopperdissect} \\
+\addlinespace
+Documented translation path & Published page-walk and TLB structure &
+  None; behaviour is inferred from pointer chases &
+  \citep{jia2018volta, jia2019turing} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+There is no hardware prefetcher of the kind a CPU relies on. A CPU stride
+prefetcher can rescue a badly written loop by observing the access stream and
+issuing ahead of it; on a GPU the corresponding function is performed by having
+more warps resident, which is a different mechanism with a different failure
+mode. Nothing in the memory system will convert a stride-eight access into a
+stride-one access, and \cref{tab:ch6-txn-patterns} therefore describes a
+penalty the programmer pays in full. The asynchronous copy and
+tensor-memory-accelerator facilities of recent architectures
+\citep{choquette2021a100, choquette2023hopper} are prefetching in the sense
+that they overlap transfer with compute, but they are explicitly programmed;
+they schedule a movement the programmer has already specified rather than
+predicting one.
+
+The caches are small measured per thread, as the derived $38$ bytes of L2 per
+resident thread in \cref{sec:ch6-levels} makes plain, and they are not
+primarily there to hold working sets. Their most valuable function is
+request coalescing across warps and the servicing of broadcast reads; treating
+them as a capacity resource is the most common way to be disappointed by a GPU.
+
+Finally there are effects that are real and poorly documented. Address
+translation has multiple levels, and \citet{jia2018volta} show that a
+pointer chase which misses in the translation structures reports a latency
+several times the nominal DRAM figure, which is why
+\cref{tab:ch6-capacities} declines to quote a single number for that row.
+Partition camping --- a stride that maps a disproportionate share of a
+kernel's addresses onto one memory partition or one L2 slice, leaving the rest
+idle --- is measurable but the hashing function that would let a programmer
+predict it is not published; \citet{mei2017memoryhierarchy} and
+\citet{abdelkhalik2022ampere} recover parts of it by microbenchmark for
+specific chips, and \citet{luo2025hopperdissect} do the same for the split
+Hopper L2. The correct posture is the one \cref{app:repro} adopts throughout:
+where the model and the machine disagree, prefer the measurement, name the
+chip, and do not generalise it into an architectural claim.
+
+\Cref{ch:cuda} now turns to the programming model that exposes all of this,
+and \cref{ch:sgemm} pays for the whole argument with a measured study in which
+coalescing, tiling and bank padding appear as three of ten successive
+optimisations.

@@ -1,0 +1,109 @@
+% ---------------------------------------------------------------------------
+% Notation and conventions
+% ---------------------------------------------------------------------------
+\chapter*{Notation and Conventions}
+\addcontentsline{toc}{chapter}{Notation and Conventions}
+\markboth{Notation and Conventions}{Notation and Conventions}
+
+\section*{Symbols}
+
+\begin{longtable}{@{}l>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Meaning} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Symbol} & \textbf{Meaning} \\
+\midrule
+\endhead
+$\peakflops$ & Peak arithmetic throughput of a machine, in \gflops{} or \tflops{}. \\
+$\peakbw$ & Peak achievable off-chip memory bandwidth, in \gbs{} or \tbs{}. \\
+$\ai$ & Arithmetic intensity: floating-point operations executed per byte of
+        off-chip traffic, in \flopbyte{}. \\
+$\ridge$ & Ridge point of the Roofline, $\peakflops/\peakbw$: the smallest
+           arithmetic intensity at which a kernel can reach peak compute. \\
+$P$ & Attained performance, $P = \min(\peakflops,\ \peakbw \cdot \ai)$. \\
+$W$ & Warp width; $W = 32$ on every NVIDIA architecture discussed here. \\
+$N$ & Problem dimension of a square matrix multiply, $\matC \leftarrow \alpha\matA\matB + \beta\matC$
+      with $\matA,\matB,\matC \in \mathbb{R}^{N \times N}$. \\
+$B_M \times B_N$ & Tile of the output matrix computed by one thread block. \\
+$B_K$ & Depth of the reduction tile staged in \smem{} per iteration. \\
+$T_M \times T_N$ & Sub-tile of the output computed by a single thread
+                   (the register-blocking factor). \\
+$\mathcal{O}$ & Achieved occupancy: resident warps per \sm{} divided by the
+                architectural maximum. \\
+$f$ & Serial fraction of a workload, as used in Amdahl's law. \\
+$S(p)$ & Speedup on $p$ processors. \\
+$m$ & Active-lane mask of a warp: a $W$-bit vector, bit $i$ set when lane $i$
+      is enabled. \\
+$\tau$ & Memory latency in clock cycles. \\
+$n_{\text{txn}}$ & Number of memory transactions a single warp instruction
+                   generates. \\
+\bottomrule
+\end{longtable}
+
+\section*{Terminology}
+
+The GPU literature is vendor-fragmented, and the same structure carries
+different names in different documents. This paper standardises on NVIDIA's
+vocabulary, because the prescribed text does
+\citep{sarangi2022bca}, while noting the equivalents where they matter.
+
+\begin{longtable}{@{}
+  >{\raggedright\arraybackslash}p{0.17\linewidth}
+  >{\raggedright\arraybackslash}p{0.53\linewidth}
+  >{\raggedright\arraybackslash}p{0.22\linewidth}@{}}
+\toprule
+\textbf{This paper} & \textbf{Meaning} & \textbf{AMD / OpenCL term} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{This paper} & \textbf{Meaning} & \textbf{AMD / OpenCL term} \\
+\midrule
+\endhead
+Thread & The unit of the scalar programming abstraction; owns registers and a
+         logical program counter. & Work item \\
+Warp & The 32 threads that the hardware issues together from one instruction
+       fetch. & Wavefront (64 on GCN) \\
+Thread block, CTA & A group of threads guaranteed to be co-resident on one
+                    \sm{} and able to share \smem{} and barriers. & Work group \\
+Grid & The complete set of blocks launched by one kernel invocation. & NDRange \\
+Streaming multiprocessor (\sm{}) & The replicated core tile: schedulers,
+                                   register file, ALUs, \smem{}. & Compute unit \\
+CUDA core & One scalar floating-point/integer lane inside an \sm{}. & Stream processor \\
+Shared memory & Programmer-managed on-chip scratchpad, banked 32 ways. & Local memory \\
+Global memory & Off-chip DRAM (GDDR or HBM) visible to all threads. & Global memory \\
+Kernel & A function compiled for and launched on the device. & Kernel \\
+\bottomrule
+\end{longtable}
+
+\section*{Conventions}
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Prescribed-text references.} Section numbers written as
+        \bca{12.5} or \bcaapp{B} refer to S.~R.~Sarangi, \bcabook{}, v3.07
+        \citep{sarangi2022bca}, the prescribed text for ELL305. Each chapter
+        opens with an explicit statement of the sections it covers, and
+        \cref{app:textbook-map} collects all of them into the mapping the
+        course form requests.
+  \item \textbf{Measured versus quoted numbers.} Any figure or table reporting
+        performance we measured ourselves is labelled \emph{measured} and its
+        platform is stated. Numbers taken from vendor whitepapers or from the
+        microbenchmarking literature are cited at the point of use. We do not
+        mix the two in a single column without saying so.
+  \item \textbf{Undocumented microarchitecture.} GPU internals are only
+        partially documented. Where a claim rests on reverse engineering
+        rather than on a vendor specification --- cache line sizes, register
+        bank counts, instruction latencies --- the source microbenchmark study
+        is cited explicitly, and the claim is presented as an inference about
+        one measured chip rather than as an architectural guarantee.
+  \item \textbf{Figures.} Every diagram in this paper is drawn in TikZ or
+        pgfplots from data in the repository; none is a captured image.
+  \item \textbf{Colour.} Figures use a fixed palette:
+        \textcolor{simtblue!80!black}{blue} for memory and storage,
+        \textcolor{simtorange!85!black}{orange} for arithmetic datapaths,
+        \textcolor{simtpurple}{purple} for control and scheduling,
+        \textcolor{simtteal}{teal} for interconnect,
+        \textcolor{simtgreen!70!black}{green} for the efficient case and
+        \textcolor{simtred}{red} for the pathological one.
+\end{itemize}

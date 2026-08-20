@@ -1,0 +1,334 @@
+% ---------------------------------------------------------------------------
+% preamble.tex -- shared preamble for "The SIMT Bargain"
+% ELL305 Computer Architecture term paper, IIT Delhi.
+%
+% Course-mandated page geometry: A4, 11pt, single-spaced, 1 inch margins,
+% 0.5 inch left gutter (implemented as a binding offset).
+% ---------------------------------------------------------------------------
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+\usepackage[
+  a4paper,
+  margin=1in,
+  bindingoffset=0.5in,
+  headheight=14pt,
+  includeheadfoot=false
+]{geometry}
+
+% Mathematics -----------------------------------------------------------------
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{mathtools}
+\usepackage{siunitx}
+\sisetup{
+  group-separator={,},
+  group-minimum-digits=4,
+  detect-weight=true,
+  detect-family=true
+}
+
+% Tables ---------------------------------------------------------------------
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{makecell}
+\usepackage{threeparttable}
+\usepackage{array}
+
+% Floats, captions, lists ----------------------------------------------------
+\usepackage{graphicx}
+\usepackage[font=small,labelfont=bf,textfont=it]{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{emptypage}
+\usepackage{placeins}
+\usepackage{multicol}
+
+% This document is roughly sixty per cent floats by area, so the default float
+% separation costs many pages of whitespace over a hundred and fifty of them.
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{10pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{5pt}
+\setlength{\belowcaptionskip}{2pt}
+
+% Drawing --------------------------------------------------------------------
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage{pgfplotstable}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{
+  arrows.meta,
+  backgrounds,
+  calc,
+  chains,
+  decorations.pathmorphing,
+  decorations.pathreplacing,
+  decorations.markings,
+  fit,
+  matrix,
+  patterns,
+  positioning,
+  shadows.blur,
+  shapes.geometric,
+  shapes.misc,
+  shapes.arrows,
+  shapes.multipart,
+  spy
+}
+
+% Code listings --------------------------------------------------------------
+\usepackage{listings}
+
+% Headers, sectioning --------------------------------------------------------
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+% Permit hyphenation inside monospaced text, so long identifiers can break.
+\usepackage[htt]{hyphenat}
+
+% Cross-references (load hyperref late, cleveref last) -----------------------
+\usepackage[
+  hidelinks,
+  bookmarksnumbered,
+  pdftitle={The SIMT Bargain: How the GPU Became a General-Purpose Multiprocessor},
+  pdfsubject={ELL305 Computer Architecture Term Paper}
+]{hyperref}
+\usepackage[nameinlink,capitalise]{cleveref}
+
+% Bibliography ---------------------------------------------------------------
+\usepackage[numbers,sort&compress]{natbib}
+\bibliographystyle{plainnat}
+\setcitestyle{square}
+
+% ---------------------------------------------------------------------------
+% Colour palette. Every figure in the paper draws from this palette so that
+% the same physical structure always carries the same colour: memory is blue,
+% compute is orange, control is purple, off-chip traffic is red.
+% ---------------------------------------------------------------------------
+\definecolor{simtblue}{RGB}{31,102,166}     % memory / storage structures
+\definecolor{simtorange}{RGB}{214,120,28}   % arithmetic / datapath
+\definecolor{simtpurple}{RGB}{112,66,150}   % control / scheduling
+\definecolor{simtgreen}{RGB}{45,134,89}     % good / converged / coalesced
+\definecolor{simtred}{RGB}{190,50,50}       % bad / divergent / uncoalesced
+\definecolor{simtgray}{RGB}{110,110,110}    % inert / idle
+\definecolor{simtteal}{RGB}{29,132,140}     % interconnect
+\definecolor{shade}{RGB}{242,242,242}
+
+\tikzset{
+  every picture/.append style={font=\sffamily\small},
+  % Structural blocks -------------------------------------------------------
+  blk/.style={
+    draw=simtgray, fill=shade, rounded corners=2pt,
+    minimum height=7mm, minimum width=16mm, align=center,
+    inner sep=2pt, font=\sffamily\scriptsize
+  },
+  memblk/.style={blk, draw=simtblue, fill=simtblue!10},
+  alublk/.style={blk, draw=simtorange, fill=simtorange!12},
+  ctrlblk/.style={blk, draw=simtpurple, fill=simtpurple!12},
+  netblk/.style={blk, draw=simtteal, fill=simtteal!12},
+  okblk/.style={blk, draw=simtgreen, fill=simtgreen!12},
+  badblk/.style={blk, draw=simtred, fill=simtred!12},
+  idleblk/.style={blk, draw=simtgray, fill=simtgray!12, text=simtgray},
+  % Lane / cell grids -------------------------------------------------------
+  cell/.style={
+    draw=simtgray, minimum size=5.2mm, inner sep=0pt,
+    font=\sffamily\tiny, anchor=center
+  },
+  activecell/.style={cell, fill=simtgreen!25, draw=simtgreen!70!black},
+  inactivecell/.style={cell, fill=simtgray!15, text=simtgray!80},
+  hotcell/.style={cell, fill=simtred!25, draw=simtred!70!black},
+  warmcell/.style={cell, fill=simtorange!25, draw=simtorange!70!black},
+  memcell/.style={cell, fill=simtblue!15, draw=simtblue!60!black},
+  % Arrows ------------------------------------------------------------------
+  flow/.style={-{Stealth[length=2mm]}, semithick, draw=simtgray!80!black},
+  dataflow/.style={flow, draw=simtblue},
+  ctrlflow/.style={flow, draw=simtpurple, dashed},
+  timeaxis/.style={-{Stealth[length=2.4mm]}, thick, draw=simtgray},
+  % Annotation --------------------------------------------------------------
+  note/.style={font=\sffamily\tiny, text=simtgray!60!black, align=center},
+  lbl/.style={font=\sffamily\scriptsize, align=center},
+  hdr/.style={font=\sffamily\scriptsize\bfseries, align=center},
+  brace/.style={decorate, decoration={brace, amplitude=4pt}, draw=simtgray}
+}
+
+\pgfplotsset{
+  simtaxis/.style={
+    width=0.82\linewidth, height=6.2cm,
+    grid=major,
+    grid style={draw=simtgray!25},
+    tick label style={font=\sffamily\scriptsize},
+    label style={font=\sffamily\small},
+    title style={font=\sffamily\small\bfseries},
+    legend style={
+      font=\sffamily\scriptsize, draw=simtgray!40,
+      fill=white, fill opacity=0.9, text opacity=1
+    },
+    every axis plot/.append style={semithick}
+  },
+  simtbar/.style={
+    simtaxis,
+    ybar,
+    ymajorgrids=true, xmajorgrids=false,
+    bar width=8pt,
+    enlarge x limits=0.12
+  }
+}
+
+% ---------------------------------------------------------------------------
+% CUDA listing style
+% ---------------------------------------------------------------------------
+\lstdefinelanguage{CUDA}[ANSI]{C++}{
+  morekeywords={
+    __global__,__device__,__host__,__shared__,__constant__,__restrict__,
+    __syncthreads,__syncwarp,__ldg,__shfl_sync,__shfl_down_sync,
+    __ballot_sync,__activemask,__popc,__half,__half2,half,half2,
+    threadIdx,blockIdx,blockDim,gridDim,warpSize,
+    dim3,cudaMalloc,cudaFree,cudaMemcpy,cudaMemcpyAsync,cudaDeviceSynchronize,
+    cudaEventCreate,cudaEventRecord,cudaEventElapsedTime,cudaStream_t,
+    float4,float2,make_float4,nv_bfloat16,
+    wmma,fragment,load_matrix_sync,store_matrix_sync,mma_sync,fill_fragment,
+    cp_async,__pipeline_commit,__pipeline_wait_prior
+  },
+  sensitive=true
+}
+
+\lstdefinestyle{simtcode}{
+  language=CUDA,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{simtpurple}\bfseries,
+  commentstyle=\color{simtgreen!70!black}\itshape,
+  stringstyle=\color{simtorange!80!black},
+  numberstyle=\ttfamily\tiny\color{simtgray},
+  numbers=left,
+  numbersep=7pt,
+  stepnumber=1,
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=true,
+  tabsize=2,
+  frame=leftline,
+  framerule=0.9pt,
+  rulecolor=\color{simtblue!45},
+  framexleftmargin=3pt,
+  xleftmargin=12pt,
+  aboveskip=0.9em,
+  belowskip=0.6em,
+  captionpos=b,
+  escapeinside={(*@}{@*)}
+}
+\lstset{style=simtcode}
+\renewcommand{\lstlistingname}{Listing}
+\renewcommand{\lstlistlistingname}{List of Listings}
+
+% ---------------------------------------------------------------------------
+% Headers and footers
+% ---------------------------------------------------------------------------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[LE,RO]{\sffamily\scriptsize\thepage}
+\fancyhead[RE]{\sffamily\scriptsize\nouppercase{\leftmark}}
+\fancyhead[LO]{\sffamily\scriptsize\nouppercase{\rightmark}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{simtgray!50}\leaders\hrule height \headrulewidth\hfill}}
+\fancypagestyle{plain}{\fancyhf{}\renewcommand{\headrulewidth}{0pt}}
+
+\titleformat{\chapter}[display]
+  {\sffamily\huge\bfseries}
+  {\color{simtgray}\sffamily\normalsize\MakeUppercase{\chaptertitlename}\ \thechapter}
+  {6pt}
+  {\color{simtblue!85!black}}
+  [{\color{simtgray!40}\titlerule[0.8pt]}]
+\titlespacing*{\chapter}{0pt}{-10pt}{24pt}
+
+\titleformat{\section}
+  {\sffamily\large\bfseries\color{simtblue!75!black}}{\thesection}{0.7em}{}
+\titleformat{\subsection}
+  {\sffamily\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}
+  {\sffamily\small\bfseries\itshape}{\thesubsubsection}{0.6em}{}
+
+\setcounter{secnumdepth}{3}
+% Chapters and sections only: with 184 headings a two-level contents is
+% navigable, whereas a three-level one runs to several extra pages.
+\setcounter{tocdepth}{1}
+
+% Float placement: this document is figure-dense, so LaTeX needs a longer
+% leash than the defaults allow before it starts deferring floats.
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.75}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{5}
+
+% ---------------------------------------------------------------------------
+% Semantic macros. Using these instead of raw text keeps terminology and
+% units uniform across eleven chapters written at different times.
+% ---------------------------------------------------------------------------
+\newcommand{\simt}{SIMT}
+\newcommand{\simd}{SIMD}
+\newcommand{\sm}{SM}
+\newcommand{\smem}{shared memory}
+% Long API identifiers such as cudaOccupancyMaxActiveBlocksPerMultiprocessor do
+% not fit in a measure this narrow, and monospaced fonts are not hyphenated by
+% default, so \code permits breaks inside an identifier rather than producing an
+% overfull line.
+\newcommand{\code}[1]{\texttt{\small\hyphenchar\font=`\-\relax #1}}
+\newcommand{\kernel}[1]{\texttt{\small #1}}
+
+% Units and quantities
+\newcommand{\gflops}{GFLOP/s}
+\newcommand{\tflops}{TFLOP/s}
+\newcommand{\gbs}{GB/s}
+\newcommand{\tbs}{TB/s}
+\newcommand{\flopbyte}{FLOP/byte}
+\newcommand{\bytes}[1]{\num{#1}~bytes}
+
+% Matrices and the GEMM problem, referenced from Chapters 1, 6, 8 and 9
+\newcommand{\matA}{\mathbf{A}}
+\newcommand{\matB}{\mathbf{B}}
+\newcommand{\matC}{\mathbf{C}}
+\newcommand{\matD}{\mathbf{D}}
+\newcommand{\ai}{I}                        % arithmetic intensity
+\newcommand{\peakflops}{\pi}               % peak compute rate
+\newcommand{\peakbw}{\beta}                % peak bandwidth
+\newcommand{\ridge}{\ai_{\mathrm{ridge}}}
+
+% Textbook cross-references. The course form (Q8) asks which parts of the
+% prescribed text the paper spans, so every mapping claim in the body uses
+% these macros and is collected mechanically in Appendix A.
+\newcommand{\bcabook}{\emph{Basic Computer Architecture}}
+\newcommand{\bca}[1]{\S#1}
+\newcommand{\bcaapp}[1]{Appendix~#1}
+% Sentence-initial variants, by analogy with \Cref, so a reference can open a
+% sentence without starting it with a section sign.
+\newcommand{\Bca}[1]{Section~#1}
+\newcommand{\Bcaapp}[1]{Appendix~#1}
+\newcommand{\hpsix}{\emph{Computer Architecture: A Quantitative Approach}}
+
+% Highlight boxes built from plain TikZ so no extra package is required.
+\newenvironment{keypoint}[1]
+  {\par\needspace{3\baselineskip}\begin{center}
+   \begin{minipage}{0.94\linewidth}
+   \color{black}\small
+   \textcolor{simtblue!80!black}{\sffamily\bfseries #1}\par\vspace{2pt}
+   \hrule height 0.5pt\vspace{4pt}}
+  {\par\vspace{2pt}\hrule height 0.5pt\end{minipage}\end{center}\par}
+
+% A short marker used at the head of each chapter to declare its textbook
+% coverage; it renders as an indented italic note.
+\newcommand{\textbookmap}[1]{%
+  \par\vspace{2pt}%
+  \begin{center}\begin{minipage}{0.94\linewidth}%
+  \footnotesize\itshape\color{simtgray!25!black}%
+  \textbf{Prescribed-text coverage.} #1%
+  \end{minipage}\end{center}%
+  \par\vspace{4pt}}

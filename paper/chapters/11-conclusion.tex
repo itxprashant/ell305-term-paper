@@ -1,0 +1,301 @@
+% ---------------------------------------------------------------------------
+% Chapter 11 -- Conclusion                                budget: 4 pages
+% ---------------------------------------------------------------------------
+\chapter{Conclusion}
+\label{ch:conclusion}
+
+\textbookmap{Primary: \bca{12.7} (summary of multiprocessor organisation),
+\bcaapp{B} (graphics processors). This chapter closes the mapping assembled in
+\cref{app:textbook-map}.}
+
+\section{The bargain, in its final form}
+\label{sec:ch11-bargain}
+
+The graphics processor became a general-purpose multiprocessor by making one
+trade and then paying for it consistently at every level of the machine. The
+trade is this: the hardware offers the programmer a scalar thread with its own
+registers, its own logical program counter and its own address arithmetic, and
+in exchange it reserves the right to execute thirty-two such threads from a
+single instruction fetch, sharing one datapath, one instruction buffer and one
+set of memory transactions. What the programmer receives is a model in which
+parallelism is expressed by writing ordinary sequential code and launching a
+great many copies of it, with no vector width in the source, no mask
+arithmetic and no explicit packing. What the programmer surrenders is the
+guarantee that those copies are independent. They are independent in their
+results and not in their timing, and the whole of this paper has been an
+account of where that distinction becomes expensive: in
+\cref{ch:divergence} when lanes disagree about a branch, in \cref{ch:memory}
+when they disagree about which cache line they want, in \cref{ch:sm} when the
+register file cannot hold enough of them to hide latency, in
+\cref{ch:tensor-cores} when the datapath they share is no longer general, and
+in \cref{ch:multigpu} when the machine they share is no longer one die.
+
+\begin{keypoint}{The bargain}
+\simt{} sells a scalar programming model at the price of a per-lane
+performance guarantee. Every optimisation technique in this paper is an effort
+to arrange a computation so that the price is not charged.
+\end{keypoint}
+
+\section{The ledger}
+\label{sec:ch11-ledger}
+
+A bargain has two sides, and it is worth setting them out as one object rather
+than leaving the credits in the early chapters and the debits in the late
+ones. \Cref{tab:ch11-ledger} does that. The rows are deliberately paired: each
+credit is bought by the debit that faces it, and the two are not separable
+design decisions but the same decision seen from opposite ends.
+
+\begin{table}[tbp]
+\centering
+\small
+\caption[The \simt{} ledger]{The \simt{} ledger. Each row is one consequence of the same
+architectural decision, credited where it helps and debited where it costs,
+with the chapter that established it. The reader should conclude that the
+debits are not defects awaiting repair but the price of the credits beside
+them: removing any debit would require giving up the credit that pays for it.}
+\label{tab:ch11-ledger}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{49mm}@{\ }l@{\quad}
+                  >{\raggedright\arraybackslash}p{49mm}@{\ }l@{}}
+\toprule
+\multicolumn{2}{@{}l}{\textbf{Credit}} &
+\multicolumn{2}{l@{}}{\textbf{Debit}} \\
+\midrule
+Arithmetic density: the transistor budget goes to lanes and registers rather
+than to prediction and out-of-order logic
+  & \cref{ch:second-processor}
+  & Loss of per-thread performance: any single thread runs far slower than on
+    a latency-optimised core
+  & \cref{ch:second-processor} \\
+\addlinespace
+Amortised instruction fetch: one decode drives thirty-two lanes, so the
+front-end cost per operation is divided by the warp width
+  & \cref{ch:simt-vs-simd}
+  & Serialisation on divergence: lanes that disagree execute in sequence under
+    complementary masks, at the same fetch cost
+  & \cref{ch:divergence} \\
+\addlinespace
+Scalar programming model: parallelism is written as ordinary sequential code,
+with no vector width and no mask arithmetic in the source
+  & \cref{ch:cuda}
+  & Coalescing burden shifted to software: the hardware will not repair an
+    access pattern, only report the extra transactions
+  & \cref{ch:memory} \\
+\addlinespace
+Latency tolerance: many resident warps let the scheduler cover a memory stall
+with work instead of with a cache
+  & \cref{ch:sm}
+  & Occupancy accounting: registers and \smem{} are a fixed budget divided
+    among resident warps, so every optimisation trades against residency
+  & \cref{ch:sm} \\
+\addlinespace
+Transparent scaling: a grid of independent blocks runs correctly on any number
+of \sm{}s, and the same source scales across machine widths and across devices
+  & \cref{ch:multigpu}
+  & Fragility to problem shape: performance depends on tile dimensions,
+    alignment and communication volume rather than on operation count
+  & \cref{ch:sgemm} \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+\section{What the measured study demonstrated, as a method}
+\label{sec:ch11-method}
+
+The optimisation study of \cref{ch:sgemm} was included for a methodological
+reason rather than to establish a number. Its point is that the sequence of
+optimisations is predictable from the architecture and not discovered by
+search: coalescing comes first because the memory chapter says the transaction
+count dominates, tiling comes next because the arithmetic intensity of the
+naive kernel is bounded below the ridge point, register blocking follows
+because \smem{} bandwidth becomes the new limit once global traffic has been
+removed, and so on down the list. Each step's effect can be stated in advance
+by computing the new arithmetic intensity and reading off the Roofline where
+the kernel should land \citep{williams2009roofline,volkov2008benchmarking}. The
+architectural content is then in the residual: where the measurement matches
+the prediction, the model was sufficient, and where it does not, some
+undocumented mechanism --- a bank conflict, an issue-rate limit, a scheduling
+constraint that no public document describes --- has intervened, and the gap
+is what identifies it. A study that only reported final throughput would have
+demonstrated nothing about the machine.
+
+\Cref{tab:ch11-method} makes the predictability claim checkable by naming, for
+each stage of the sequence, the architectural fact that forces it and the
+chapter in which that fact was established. No result appears in the table;
+the point is precisely that the column of predictions can be filled in before
+any kernel is compiled.
+
+\begin{table}[tbp]
+\centering
+\small
+\caption[The optimisation sequence of \cref{ch:sgemm} with the architectural fact that predicts each\,\ldots]{The optimisation sequence of \cref{ch:sgemm} with the architectural
+fact that predicts each step, stated without reference to any measurement. The
+reader should conclude that the ordering is not the result of a search over
+implementations: it is derivable in advance, and the measurement's function is
+to expose the residual that the derivation does not account for.}
+\label{tab:ch11-method}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{40mm}
+                  >{\raggedright\arraybackslash}p{62mm}l@{}}
+\toprule
+Stage of the sequence & Architectural fact that predicts its effect
+                      & Established in \\
+\midrule
+Fix the access pattern first & Transaction count per warp instruction, not
+                               instruction count, sets the traffic
+                             & \cref{ch:memory} \\
+\addlinespace
+Stage tiles in \smem{} & Reuse raises arithmetic intensity, moving the kernel
+                         towards the ridge point of the Roofline
+                       & \cref{ch:sgemm} \\
+\addlinespace
+Remove bank conflicts & A conflicting \smem{} access serialises within the
+                        warp, exactly as a divergent branch does
+                      & \cref{ch:divergence} \\
+\addlinespace
+Block into registers & Once global traffic is amortised, the on-chip
+                       bandwidth becomes the new binding constraint
+                     & \cref{ch:sm} \\
+\addlinespace
+Overlap and re-tune residency & Latency is hidden by resident warps, and every
+                                register spent competes with residency
+                              & \cref{ch:sm} \\
+\addlinespace
+Move to the matrix unit & A kernel at its scalar roof can only advance by
+                          changing the datapath it issues to
+                        & \cref{ch:tensor-cores} \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+\section{Open problems, stated without hype}
+\label{sec:ch11-open}
+
+Three problems remain open, and none of them is close to being solved by more
+of the same.
+
+\emph{Divergence is irreducible while the datapath is shared.} Every proposal
+in the literature --- dynamic warp formation, thread frontiers, multi-path
+execution, per-thread program counters --- redistributes the cost of
+divergence rather than eliminating it
+\citep{fung2007dwf,diamos2011threadfrontiers,eltantawy2014multipath,%
+eltantawy2016mimd}. This is not a failure of ingenuity. If $k$ lanes must
+execute different instructions in the same cycle, then either there are $k$
+instruction issue paths, in which case the amortisation that motivated the
+design is gone, or there are not, in which case something serialises. The only
+open question is where in the design the serialisation is placed, not whether
+it exists.
+
+\emph{Vendor opacity is a structural obstacle.} A striking amount of what this
+paper had to assert about real hardware rests on microbenchmark archaeology
+rather than on documentation: cache line and sector sizes, register bank
+counts, instruction latencies, the internal data layout of the matrix unit
+\citep{wong2010demystifying,mei2017memoryhierarchy,jia2018volta,%
+abdelkhalik2022ampere,sun2023dissectingtensorcore,luo2024hopperbench}. Those
+papers are excellent and they should not have been necessary. The cost is
+borne twice: teaching must present measured inferences about one chip where it
+would prefer to present architectural guarantees, and research must re-derive
+the same facts at every generation before it can begin.
+
+\emph{How much specialisation can a general-purpose processor absorb?} The
+matrix unit of \cref{ch:tensor-cores} is a fixed-function block with a fixed
+shape, a fixed set of admissible precisions and a required data layout, placed
+inside a processor whose entire claim to generality was that it had stopped
+being fixed-function. That is the same structure as the pipeline of
+\cref{ch:graphics-pipeline}, where fixed-function vertex and fragment stages
+were replaced by programmable ones precisely because the fixed ratios between
+them wasted silicon whenever a workload did not match the assumed mix.
+\Cref{fig:ch11-arc} draws the loop this paper has traced, and
+\cref{tab:ch11-open} states each open problem against the chapter that raises
+it. Whether the current arrangement is a stable equilibrium or the beginning
+of another cycle is genuinely unknown, and the argument for either answer is
+the one this paper started with: the balance between the generality a
+processor offers and the throughput it can deliver at a fixed transistor
+budget.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+
+\node[blk, minimum width=20mm, minimum height=9mm] (fixed) at (0,0)
+  {fixed-function\\graphics pipeline};
+\node[ctrlblk, minimum width=20mm, minimum height=9mm] (unified) at (3.1,0)
+  {unified\\shader core};
+\node[alublk, minimum width=20mm, minimum height=9mm] (simt) at (6.2,0)
+  {\simt{} scalar\\thread model};
+\node[memblk, minimum width=20mm, minimum height=9mm] (mem) at (9.3,0)
+  {coalescing and\\the memory wall};
+\node[alublk, minimum width=20mm, minimum height=9mm] (tc) at (12.4,0)
+  {fixed-function\\matrix unit};
+
+\foreach \a/\b in {fixed/unified, unified/simt, simt/mem, mem/tc}{
+  \draw[flow, draw=simtgray] (\a) -- (\b);
+}
+
+\node[note, anchor=north, text width=24mm] at (1.55,-0.62)
+  {load imbalance between fixed stages};
+\node[note, anchor=north, text width=24mm] at (4.65,-0.62)
+  {one fetch for thirty-two lanes};
+\node[note, anchor=north, text width=24mm] at (7.75,-0.62)
+  {the datapath outruns its bandwidth};
+\node[note, anchor=north, text width=24mm] at (10.85,-0.62)
+  {specialise the inner loop again};
+
+\draw[ctrlflow, draw=simtpurple, rounded corners=4pt]
+  (tc.north) -- ++(0,1.0) -- (0,1.0) -- (fixed.north);
+\node[note, anchor=south, text=simtpurple, text width=76mm] at (6.2,1.12)
+  {the same question returns one level down: how much fixed function can a
+   general-purpose processor hold?};
+
+\end{tikzpicture}
+\caption[The paper's argument as a single chain: fixed-function stages were unified because their\,\ldots]{The paper's argument as a single chain: fixed-function stages were
+unified because their fixed ratios wasted silicon, unification produced the
+\simt{} thread model, that model made bandwidth rather than arithmetic the
+binding constraint, and the response was to reintroduce a fixed-function unit
+at the innermost loop. The reader should conclude that the specialisation
+question of \cref{ch:tensor-cores} is the same question
+\cref{ch:graphics-pipeline} answered in the opposite direction, asked again at
+a different level.}
+\label{fig:ch11-arc}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\small
+\caption[The three open problems, the form each takes, and the chapter in which the paper raises it]{The three open problems, the form each takes, and the chapter in
+which the paper raises it. The reader should conclude that none of the three
+is an implementation defect: each is a consequence of a choice the
+architecture makes deliberately, and would be resolved only by unmaking that
+choice.}
+\label{tab:ch11-open}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{34mm}
+                  >{\raggedright\arraybackslash}p{72mm}l@{}}
+\toprule
+Open problem & Why it does not close & Raised in \\
+\midrule
+Divergence & Independent control flow and amortised fetch are the same
+             resource; any scheme moves the serialisation rather than
+             removing it
+           & \cref{ch:divergence} \\
+\addlinespace
+Vendor opacity & Performance-relevant microarchitecture is undocumented, so
+                 both teaching and research proceed by re-measuring each
+                 generation
+               & \cref{ch:sm}, \cref{ch:memory} \\
+\addlinespace
+Limits of specialisation & A fixed-shape unit inside a general-purpose
+                           processor recreates the fixed-ratio problem that
+                           unification was introduced to solve
+                         & \cref{ch:tensor-cores},
+                           \cref{ch:graphics-pipeline} \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+The graphics processor is now the second general-purpose processor in most
+machines that have one, and it earned that position by a trade it has never
+renegotiated. It is worth stating plainly, because the trade is usually
+described only in its favourable direction: the machine is fast because it
+does not promise that your threads are independent. Everything else in this
+paper follows from that sentence.

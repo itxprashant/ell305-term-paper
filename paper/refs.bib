@@ -1,0 +1,910 @@
+% ===========================================================================
+% refs.bib -- bibliography for "The SIMT Bargain"
+% ELL305 Computer Architecture term paper, IIT Delhi.
+%
+% Maintenance policy
+% ------------------
+% This file is the citation of record and is written as plain BibTeX so that
+% it round-trips through Zotero (File > Import > BibTeX) without loss. Two
+% rules are enforced:
+%
+%   1. Every entry is a primary source: a peer-reviewed paper, a standards
+%      document, a vendor architecture whitepaper, or official vendor
+%      reference documentation. Blog posts, lecture-slide mirrors, content
+%      aggregators (ResearchGate, Scribd, SciSpace) and question-and-answer
+%      sites are not cited, even where they were useful for orientation.
+%   2. GPU microarchitecture is under-documented, so claims that rest on
+%      reverse engineering are cited to the microbenchmark study that
+%      established them rather than presented as vendor-guaranteed fact. The
+%      relevant entries are grouped under "Microbenchmark archaeology" below.
+%
+% Ordering: grouped by theme, alphabetical within group.
+% ===========================================================================
+
+
+% ---------------------------------------------------------------------------
+% Prescribed and secondary textbooks (ELL305 reading list)
+% ---------------------------------------------------------------------------
+
+@book{sarangi2022bca,
+  author    = {Sarangi, Smruti R.},
+  title     = {Basic Computer Architecture},
+  edition   = {Version 3.07},
+  publisher = {Self-published},
+  year      = {2022},
+  url       = {https://srsarangi.github.io/archbook/archbook.pdf},
+  note      = {Prescribed text for ELL305. Appendix~B covers graphics
+               processors; Chapter~12 covers multiprocessor systems}
+}
+
+@book{hennessy2017quantitative,
+  author    = {Hennessy, John L. and Patterson, David A.},
+  title     = {Computer Architecture: A Quantitative Approach},
+  edition   = {6},
+  publisher = {Morgan Kaufmann},
+  address   = {Cambridge, MA},
+  year      = {2017},
+  isbn      = {9780128119051},
+  note      = {Chapter~4, ``Data-Level Parallelism in Vector, SIMD, and GPU
+               Architectures''}
+}
+
+@book{kirk2016pmpp,
+  author    = {Kirk, David B. and Hwu, Wen-mei W.},
+  title     = {Programming Massively Parallel Processors: A Hands-on Approach},
+  edition   = {3},
+  publisher = {Morgan Kaufmann},
+  year      = {2016},
+  isbn      = {9780128119860}
+}
+
+@book{kogge1981pipelined,
+  author    = {Kogge, Peter M.},
+  title     = {The Architecture of Pipelined Computers},
+  publisher = {McGraw-Hill},
+  year      = {1981},
+  isbn      = {9780070352379}
+}
+
+@article{patterson1985risc,
+  author  = {Patterson, David A.},
+  title   = {Reduced Instruction Set Computers},
+  journal = {Communications of the ACM},
+  volume  = {28},
+  number  = {1},
+  pages   = {8--21},
+  year    = {1985},
+  doi     = {10.1145/2465.214917}
+}
+
+
+% ---------------------------------------------------------------------------
+% Foundations: taxonomy, scaling laws, vector machines
+% ---------------------------------------------------------------------------
+
+@inproceedings{amdahl1967,
+  author    = {Amdahl, Gene M.},
+  title     = {Validity of the Single Processor Approach to Achieving Large
+               Scale Computing Capabilities},
+  booktitle = {Proceedings of the AFIPS Spring Joint Computer Conference},
+  pages     = {483--485},
+  year      = {1967},
+  doi       = {10.1145/1465482.1465560}
+}
+
+@article{dennard1974,
+  author  = {Dennard, Robert H. and Gaensslen, Fritz H. and Yu, Hwa-Nien and
+             Rideout, V. Leo and Bassous, Ernest and LeBlanc, Andre R.},
+  title   = {Design of Ion-Implanted MOSFET's with Very Small Physical
+             Dimensions},
+  journal = {IEEE Journal of Solid-State Circuits},
+  volume  = {9},
+  number  = {5},
+  pages   = {256--268},
+  year    = {1974},
+  doi     = {10.1109/JSSC.1974.1050511}
+}
+
+@inproceedings{esmaeilzadeh2011dark,
+  author    = {Esmaeilzadeh, Hadi and Blem, Emily and St.~Amant, Renee and
+               Sankaralingam, Karthikeyan and Burger, Doug},
+  title     = {Dark Silicon and the End of Multicore Scaling},
+  booktitle = {Proceedings of the 38th Annual International Symposium on
+               Computer Architecture (ISCA)},
+  pages     = {365--376},
+  year      = {2011},
+  doi       = {10.1145/2000064.2000108}
+}
+
+@article{flynn1966,
+  author  = {Flynn, Michael J.},
+  title   = {Very High-Speed Computing Systems},
+  journal = {Proceedings of the IEEE},
+  volume  = {54},
+  number  = {12},
+  pages   = {1901--1909},
+  year    = {1966},
+  doi     = {10.1109/PROC.1966.5273}
+}
+
+@article{flynn1972,
+  author  = {Flynn, Michael J.},
+  title   = {Some Computer Organizations and Their Effectiveness},
+  journal = {IEEE Transactions on Computers},
+  volume  = {C-21},
+  number  = {9},
+  pages   = {948--960},
+  year    = {1972},
+  doi     = {10.1109/TC.1972.5009071}
+}
+
+@article{gustafson1988,
+  author  = {Gustafson, John L.},
+  title   = {Reevaluating Amdahl's Law},
+  journal = {Communications of the ACM},
+  volume  = {31},
+  number  = {5},
+  pages   = {532--533},
+  year    = {1988},
+  doi     = {10.1145/42411.42415}
+}
+
+@article{hill2008amdahl,
+  author  = {Hill, Mark D. and Marty, Michael R.},
+  title   = {Amdahl's Law in the Multicore Era},
+  journal = {Computer},
+  volume  = {41},
+  number  = {7},
+  pages   = {33--38},
+  year    = {2008},
+  doi     = {10.1109/MC.2008.209}
+}
+
+@article{moore1965,
+  author  = {Moore, Gordon E.},
+  title   = {Cramming More Components onto Integrated Circuits},
+  journal = {Electronics},
+  volume  = {38},
+  number  = {8},
+  pages   = {114--117},
+  year    = {1965}
+}
+
+@article{russell1978cray,
+  author  = {Russell, Richard M.},
+  title   = {The CRAY-1 Computer System},
+  journal = {Communications of the ACM},
+  volume  = {21},
+  number  = {1},
+  pages   = {63--72},
+  year    = {1978},
+  doi     = {10.1145/359327.359336}
+}
+
+@article{smith1982decoupled,
+  author  = {Smith, James E.},
+  title   = {Decoupled Access/Execute Computer Architectures},
+  journal = {ACM Transactions on Computer Systems},
+  volume  = {2},
+  number  = {4},
+  pages   = {289--308},
+  year    = {1984},
+  doi     = {10.1145/357401.357403}
+}
+
+@inproceedings{tullsen1995smt,
+  author    = {Tullsen, Dean M. and Eggers, Susan J. and Levy, Henry M.},
+  title     = {Simultaneous Multithreading: Maximizing On-Chip Parallelism},
+  booktitle = {Proceedings of the 22nd Annual International Symposium on
+               Computer Architecture (ISCA)},
+  pages     = {392--403},
+  year      = {1995},
+  doi       = {10.1145/223982.224449}
+}
+
+
+% ---------------------------------------------------------------------------
+% The graphics pipeline and its unification with computing
+% ---------------------------------------------------------------------------
+
+@article{blythe2006d3d10,
+  author  = {Blythe, David},
+  title   = {The {Direct3D} 10 System},
+  journal = {ACM Transactions on Graphics},
+  volume  = {25},
+  number  = {3},
+  pages   = {724--734},
+  year    = {2006},
+  doi     = {10.1145/1141911.1141947}
+}
+
+@article{buck2004brook,
+  author  = {Buck, Ian and Foley, Tim and Horn, Daniel and Sugerman, Jeremy and
+             Fatahalian, Kayvon and Houston, Mike and Hanrahan, Pat},
+  title   = {Brook for {GPUs}: Stream Computing on Graphics Hardware},
+  journal = {ACM Transactions on Graphics},
+  volume  = {23},
+  number  = {3},
+  pages   = {777--786},
+  year    = {2004},
+  doi     = {10.1145/1015706.1015800}
+}
+
+@article{dally2021gpuevolution,
+  author  = {Dally, William J. and Keckler, Stephen W. and Kirk, David B.},
+  title   = {Evolution of the Graphics Processing Unit ({GPU})},
+  journal = {IEEE Micro},
+  volume  = {41},
+  number  = {6},
+  pages   = {42--51},
+  year    = {2021},
+  doi     = {10.1109/MM.2021.3113475}
+}
+
+@article{lindholm2001vertexengine,
+  author  = {Lindholm, Erik and Kilgard, Mark J. and Moreton, Henry},
+  title   = {A User-Programmable Vertex Engine},
+  journal = {Proceedings of ACM SIGGRAPH},
+  pages   = {149--158},
+  year    = {2001},
+  doi     = {10.1145/383259.383274}
+}
+
+@article{montrym2005geforce6800,
+  author  = {Montrym, John and Moreton, Henry},
+  title   = {The {GeForce} 6800},
+  journal = {IEEE Micro},
+  volume  = {25},
+  number  = {2},
+  pages   = {41--51},
+  year    = {2005},
+  doi     = {10.1109/MM.2005.37}
+}
+
+@article{owens2007gpgpusurvey,
+  author  = {Owens, John D. and Luebke, David and Govindaraju, Naga and
+             Harris, Mark and Kr{\"u}ger, Jens and Lefohn, Aaron E. and
+             Purcell, Timothy J.},
+  title   = {A Survey of General-Purpose Computation on Graphics Hardware},
+  journal = {Computer Graphics Forum},
+  volume  = {26},
+  number  = {1},
+  pages   = {80--113},
+  year    = {2007},
+  doi     = {10.1111/j.1467-8659.2007.01012.x}
+}
+
+
+% ---------------------------------------------------------------------------
+% Anchor architecture papers
+% ---------------------------------------------------------------------------
+
+@article{choquette2018volta,
+  author  = {Choquette, Jack and Giroux, Olivier and Foley, Denis},
+  title   = {Volta: Performance and Programmability},
+  journal = {IEEE Micro},
+  volume  = {38},
+  number  = {2},
+  pages   = {42--52},
+  year    = {2018},
+  doi     = {10.1109/MM.2018.022071134}
+}
+
+@article{choquette2021a100,
+  author  = {Choquette, Jack and Gandhi, Wishwesh and Giroux, Olivier and
+             Stam, Nick and Krashinsky, Ronny},
+  title   = {{NVIDIA} {A100} Tensor Core {GPU}: Performance and Innovation},
+  journal = {IEEE Micro},
+  volume  = {41},
+  number  = {2},
+  pages   = {29--35},
+  year    = {2021},
+  doi     = {10.1109/MM.2021.3061394}
+}
+
+@article{choquette2023hopper,
+  author  = {Choquette, Jack},
+  title   = {{NVIDIA} {Hopper} {H100} {GPU}: Scaling Performance},
+  journal = {IEEE Micro},
+  volume  = {43},
+  number  = {3},
+  pages   = {9--17},
+  year    = {2023},
+  doi     = {10.1109/MM.2023.3256796}
+}
+
+@article{keckler2011gpufuture,
+  author  = {Keckler, Stephen W. and Dally, William J. and Khailany, Brucek and
+             Garland, Michael and Glasco, David},
+  title   = {{GPUs} and the Future of Parallel Computing},
+  journal = {IEEE Micro},
+  volume  = {31},
+  number  = {5},
+  pages   = {7--17},
+  year    = {2011},
+  doi     = {10.1109/MM.2011.89}
+}
+
+@article{lindholm2008tesla,
+  author  = {Lindholm, Erik and Nickolls, John and Oberman, Stuart and
+             Montrym, John},
+  title   = {{NVIDIA} {Tesla}: A Unified Graphics and Computing Architecture},
+  journal = {IEEE Micro},
+  volume  = {28},
+  number  = {2},
+  pages   = {39--55},
+  year    = {2008},
+  doi     = {10.1109/MM.2008.31}
+}
+
+@article{nickolls2010gpuera,
+  author  = {Nickolls, John and Dally, William J.},
+  title   = {The {GPU} Computing Era},
+  journal = {IEEE Micro},
+  volume  = {30},
+  number  = {2},
+  pages   = {56--69},
+  year    = {2010},
+  doi     = {10.1109/MM.2010.41}
+}
+
+@article{nickolls2008scalable,
+  author  = {Nickolls, John and Buck, Ian and Garland, Michael and
+             Skadron, Kevin},
+  title   = {Scalable Parallel Programming with {CUDA}},
+  journal = {ACM Queue},
+  volume  = {6},
+  number  = {2},
+  pages   = {40--53},
+  year    = {2008},
+  doi     = {10.1145/1365490.1365500}
+}
+
+
+% ---------------------------------------------------------------------------
+% Control divergence and the SIMT execution model
+% ---------------------------------------------------------------------------
+
+@inproceedings{diamos2011threadfrontiers,
+  author    = {Diamos, Gregory and Ashbaugh, Benjamin and Maiyuran, Subramaniam
+               and Kerr, Andrew and Wu, Haicheng and Yalamanchili, Sudhakar},
+  title     = {{SIMD} Re-Convergence at Thread Frontiers},
+  booktitle = {Proceedings of the 44th Annual IEEE/ACM International Symposium
+               on Microarchitecture (MICRO)},
+  pages     = {477--488},
+  year      = {2011},
+  doi       = {10.1145/2155620.2155676}
+}
+
+@inproceedings{eltantawy2014multipath,
+  author    = {ElTantawy, Ahmed and Ma, Jessica Wenjie and O'Connor, Mike and
+               Aamodt, Tor M.},
+  title     = {A Scalable Multi-Path Microarchitecture for Efficient {GPU}
+               Control Flow},
+  booktitle = {Proceedings of the 20th IEEE International Symposium on
+               High Performance Computer Architecture (HPCA)},
+  pages     = {248--259},
+  year      = {2014},
+  doi       = {10.1109/HPCA.2014.6835938}
+}
+
+@inproceedings{eltantawy2016mimd,
+  author    = {ElTantawy, Ahmed and Aamodt, Tor M.},
+  title     = {{MIMD} Synchronization on {SIMT} Architectures},
+  booktitle = {Proceedings of the 49th Annual IEEE/ACM International Symposium
+               on Microarchitecture (MICRO)},
+  pages     = {1--14},
+  year      = {2016},
+  doi       = {10.1109/MICRO.2016.7783714}
+}
+
+@inproceedings{fung2007dwf,
+  author    = {Fung, Wilson W. L. and Sham, Ivan and Yuan, George and
+               Aamodt, Tor M.},
+  title     = {Dynamic Warp Formation and Scheduling for Efficient {GPU}
+               Control Flow},
+  booktitle = {Proceedings of the 40th Annual IEEE/ACM International Symposium
+               on Microarchitecture (MICRO)},
+  pages     = {407--420},
+  year      = {2007},
+  doi       = {10.1109/MICRO.2007.30}
+}
+
+@inproceedings{meng2010warpsubdivision,
+  author    = {Meng, Jiayuan and Tarjan, David and Skadron, Kevin},
+  title     = {Dynamic Warp Subdivision for Integrated Branch and Memory
+               Divergence Tolerance},
+  booktitle = {Proceedings of the 37th Annual International Symposium on
+               Computer Architecture (ISCA)},
+  pages     = {235--246},
+  year      = {2010},
+  doi       = {10.1145/1815961.1815992}
+}
+
+
+% ---------------------------------------------------------------------------
+% Microbenchmark archaeology: claims about undocumented microarchitecture
+% ---------------------------------------------------------------------------
+
+@misc{abdelkhalik2022ampere,
+  author       = {Abdelkhalik, Hamdy and Arafa, Yehia and Santhi, Nandakishore
+                  and Badawy, Abdel-Hameed A.},
+  title        = {Demystifying the {Nvidia} {Ampere} Architecture through
+                  Microbenchmarking and Instruction-level Analysis},
+  year         = {2022},
+  eprint       = {2208.11174},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.AR},
+  note         = {Also in Proceedings of the IEEE High Performance Extreme
+                  Computing Conference (HPEC), 2022}
+}
+
+@inproceedings{bakhoda2009gpgpusim,
+  author    = {Bakhoda, Ali and Yuan, George L. and Fung, Wilson W. L. and
+               Wong, Henry and Aamodt, Tor M.},
+  title     = {Analyzing {CUDA} Workloads Using a Detailed {GPU} Simulator},
+  booktitle = {Proceedings of the IEEE International Symposium on Performance
+               Analysis of Systems and Software (ISPASS)},
+  pages     = {163--174},
+  year      = {2009},
+  doi       = {10.1109/ISPASS.2009.4919648}
+}
+
+@misc{jia2018volta,
+  author       = {Jia, Zhe and Maggioni, Marco and Staiger, Benjamin and
+                  Scarpazza, Daniele P.},
+  title        = {Dissecting the {NVIDIA} {Volta} {GPU} Architecture via
+                  Microbenchmarking},
+  year         = {2018},
+  eprint       = {1804.06826},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.DC}
+}
+
+@misc{jia2019turing,
+  author       = {Jia, Zhe and Maggioni, Marco and Smith, Jeffrey and
+                  Scarpazza, Daniele P.},
+  title        = {Dissecting the {NVidia} {Turing} {T4} {GPU} via
+                  Microbenchmarking},
+  year         = {2019},
+  eprint       = {1903.07486},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.DC}
+}
+
+@misc{luo2024hopperbench,
+  author       = {Luo, Weile and Fan, Ruibo and Li, Zeyu and Du, Dayou and
+                  Wang, Qiang and Chu, Xiaowen},
+  title        = {Benchmarking and Dissecting the {Nvidia} {Hopper} {GPU}
+                  Architecture},
+  year         = {2024},
+  eprint       = {2402.13499},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.AR},
+  note         = {Also in Proceedings of the IEEE International Parallel and
+                  Distributed Processing Symposium (IPDPS), 2024,
+                  pp.~656--667}
+}
+
+@misc{luo2025hopperdissect,
+  author       = {Luo, Weile and Fan, Ruibo and Li, Zeyu and Du, Dayou and
+                  Liu, Hongyuan and Wang, Qiang and Chu, Xiaowen},
+  title        = {Dissecting the {NVIDIA} {Hopper} Architecture through
+                  Microbenchmarking and Multiple Level Analysis},
+  year         = {2025},
+  eprint       = {2501.12084},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.AR}
+}
+
+@article{mei2017memoryhierarchy,
+  author  = {Mei, Xinxin and Chu, Xiaowen},
+  title   = {Dissecting {GPU} Memory Hierarchy Through Microbenchmarking},
+  journal = {IEEE Transactions on Parallel and Distributed Systems},
+  volume  = {28},
+  number  = {1},
+  pages   = {72--86},
+  year    = {2017},
+  doi     = {10.1109/TPDS.2016.2549523}
+}
+
+@inproceedings{wong2010demystifying,
+  author    = {Wong, Henry and Papadopoulou, Misel-Myrto and
+               Sadooghi-Alvandi, Maryam and Moshovos, Andreas},
+  title     = {Demystifying {GPU} Microarchitecture Through Microbenchmarking},
+  booktitle = {Proceedings of the IEEE International Symposium on Performance
+               Analysis of Systems and Software (ISPASS)},
+  pages     = {235--246},
+  year      = {2010},
+  doi       = {10.1109/ISPASS.2010.5452013}
+}
+
+
+% ---------------------------------------------------------------------------
+% Performance modelling and the measured kernel study
+% ---------------------------------------------------------------------------
+
+@inproceedings{hong2009analytical,
+  author    = {Hong, Sunpyo and Kim, Hyesoon},
+  title     = {An Analytical Model for a {GPU} Architecture with
+               Memory-Level and Thread-Level Parallelism Awareness},
+  booktitle = {Proceedings of the 36th Annual International Symposium on
+               Computer Architecture (ISCA)},
+  pages     = {152--163},
+  year      = {2009},
+  doi       = {10.1145/1555754.1555775}
+}
+
+@inproceedings{lai2013sgemm,
+  author    = {Lai, Junjie and Seznec, Andr{\'e}},
+  title     = {Performance Upper Bound Analysis and Optimization of {SGEMM}
+               on {Fermi} and {Kepler} {GPUs}},
+  booktitle = {Proceedings of the IEEE/ACM International Symposium on Code
+               Generation and Optimization (CGO)},
+  pages     = {1--10},
+  year      = {2013},
+  doi       = {10.1109/CGO.2013.6494986}
+}
+
+@inproceedings{lee2010debunking,
+  author    = {Lee, Victor W. and Kim, Changkyu and Chhugani, Jatin and
+               Deisher, Michael and Kim, Daehyun and Nguyen, Anthony D. and
+               Satish, Nadathur and Smelyanskiy, Mikhail and
+               Chennupaty, Srinivas and Hammarlund, Per and Singhal, Ronak and
+               Dubey, Pradeep},
+  title     = {Debunking the 100X {GPU} vs. {CPU} Myth: An Evaluation of
+               Throughput Computing on {CPU} and {GPU}},
+  booktitle = {Proceedings of the 37th Annual International Symposium on
+               Computer Architecture (ISCA)},
+  pages     = {451--460},
+  year      = {2010},
+  doi       = {10.1145/1815961.1816021}
+}
+
+@inproceedings{volkov2008benchmarking,
+  author    = {Volkov, Vasily and Demmel, James W.},
+  title     = {Benchmarking {GPUs} to Tune Dense Linear Algebra},
+  booktitle = {Proceedings of the 2008 ACM/IEEE Conference on Supercomputing
+               (SC)},
+  pages     = {1--11},
+  year      = {2008},
+  doi       = {10.1109/SC.2008.5214359},
+  note      = {Recipient of the SC19 Test of Time Award}
+}
+
+@phdthesis{volkov2016thesis,
+  author = {Volkov, Vasily},
+  title  = {Understanding Latency Hiding on {GPUs}},
+  school = {University of California, Berkeley},
+  year   = {2016},
+  note   = {Technical Report UCB/EECS-2016-143}
+}
+
+@article{williams2009roofline,
+  author  = {Williams, Samuel and Waterman, Andrew and Patterson, David},
+  title   = {Roofline: An Insightful Visual Performance Model for Multicore
+             Architectures},
+  journal = {Communications of the ACM},
+  volume  = {52},
+  number  = {4},
+  pages   = {65--76},
+  year    = {2009},
+  doi     = {10.1145/1498765.1498785}
+}
+
+@article{yang2020hierarchicalroofline,
+  author  = {Yang, Charlene and Kurth, Thorsten and Williams, Samuel},
+  title   = {Hierarchical {Roofline} Analysis for {GPUs}: Accelerating
+             Performance Optimization for the {NERSC-9} {Perlmutter} System},
+  journal = {Concurrency and Computation: Practice and Experience},
+  volume  = {32},
+  number  = {20},
+  year    = {2020},
+  doi     = {10.1002/cpe.5547}
+}
+
+
+% ---------------------------------------------------------------------------
+% Tensor cores, reduced precision, and domain-specific accelerators
+% ---------------------------------------------------------------------------
+
+@manual{ieee754-2019,
+  author       = {{IEEE}},
+  title        = {{IEEE} Standard for Floating-Point Arithmetic
+                  ({IEEE} Std 754-2019)},
+  organization = {IEEE},
+  year         = {2019},
+  doi          = {10.1109/IEEESTD.2019.8766229}
+}
+
+@inproceedings{jouppi2017tpu,
+  author    = {Jouppi, Norman P. and Young, Cliff and Patil, Nishant and
+               Patterson, David and Agrawal, Gaurav and Bajwa, Raminder and
+               Bates, Sarah and Bhatia, Suresh and Boden, Nan and
+               Borchers, Al and others},
+  title     = {In-Datacenter Performance Analysis of a Tensor Processing Unit},
+  booktitle = {Proceedings of the 44th Annual International Symposium on
+               Computer Architecture (ISCA)},
+  pages     = {1--12},
+  year      = {2017},
+  doi       = {10.1145/3079856.3080246}
+}
+
+@misc{kalamkar2019bfloat16,
+  author       = {Kalamkar, Dhiraj and Mudigere, Dheevatsa and Mellempudi, Naveen
+                  and Das, Dipankar and Banerjee, Kunal and Avancha, Sasikanth
+                  and Vooturi, Dharma Teja and Jammalamadaka, Nataraj and
+                  Huang, Jianyu and Yuen, Hector and Yang, Jiyan and
+                  Park, Jongsoo and Heinecke, Alexander and Georganas, Evangelos
+                  and Srinivasan, Sudarshan and Kundu, Abhisek and
+                  Smelyanskiy, Misha and Kaul, Bharat and Dubey, Pradeep},
+  title        = {A Study of {BFLOAT16} for Deep Learning Training},
+  year         = {2019},
+  eprint       = {1905.12322},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.LG}
+}
+
+@misc{markidis2018tensorcore,
+  author       = {Markidis, Stefano and Chien, Steven Wei Der and Laure, Erwin
+                  and Peng, Ivy Bo and Vetter, Jeffrey S.},
+  title        = {{NVIDIA} Tensor Core Programmability, Performance and
+                  Precision},
+  year         = {2018},
+  eprint       = {1803.04014},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.DC},
+  note         = {Also in IEEE International Parallel and Distributed
+                  Processing Symposium Workshops (IPDPSW), 2018,
+                  pp.~522--531}
+}
+
+@inproceedings{micikevicius2018mixed,
+  author    = {Micikevicius, Paulius and Narang, Sharan and Alben, Jonah and
+               Diamos, Gregory and Elsen, Erich and Garcia, David and
+               Ginsburg, Boris and Houston, Michael and Kuchaiev, Oleksii and
+               Venkatesh, Ganesh and Wu, Hao},
+  title     = {Mixed Precision Training},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2018},
+  eprint    = {1710.03740},
+  archivePrefix = {arXiv}
+}
+
+@misc{micikevicius2022fp8,
+  author       = {Micikevicius, Paulius and Stosic, Dusan and Burgess, Neil and
+                  Cornea, Marius and Dubey, Pradeep and Grisenthwaite, Richard
+                  and Ha, Sangwon and Heinecke, Alexander and Judd, Patrick and
+                  Kamalu, John and Mellempudi, Naveen and Oberman, Stuart and
+                  Shoeybi, Mohammad and Siu, Michael and Wu, Hao},
+  title        = {{FP8} Formats for Deep Learning},
+  year         = {2022},
+  eprint       = {2209.05433},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.LG}
+}
+
+@inproceedings{raihan2019tensorcoremodel,
+  author    = {Raihan, Md Aamir and Goli, Negar and Aamodt, Tor M.},
+  title     = {Modeling Deep Learning Accelerator Enabled {GPUs}},
+  booktitle = {Proceedings of the IEEE International Symposium on Performance
+               Analysis of Systems and Software (ISPASS)},
+  pages     = {79--92},
+  year      = {2019},
+  doi       = {10.1109/ISPASS.2019.00016}
+}
+
+@article{sun2023dissectingtensorcore,
+  author  = {Sun, Wei and Li, Ang and Geng, Tong and Stuijk, Sander and
+             Corporaal, Henk},
+  title   = {Dissecting Tensor Cores via Microbenchmarks: Latency,
+             Throughput and Numeric Behaviors},
+  journal = {IEEE Transactions on Parallel and Distributed Systems},
+  volume  = {34},
+  number  = {1},
+  pages   = {246--261},
+  year    = {2023},
+  doi     = {10.1109/TPDS.2022.3217824}
+}
+
+
+% ---------------------------------------------------------------------------
+% Interconnect and multi-GPU scaling
+% ---------------------------------------------------------------------------
+
+@article{foley2017nvlink,
+  author  = {Foley, Denis and Danskin, John},
+  title   = {Ultra-Performance {Pascal} {GPU} and {NVLink} Interconnect},
+  journal = {IEEE Micro},
+  volume  = {37},
+  number  = {2},
+  pages   = {7--17},
+  year    = {2017},
+  doi     = {10.1109/MM.2017.37}
+}
+
+@article{li2020nvlink,
+  author  = {Li, Ang and Song, Shuaiwen Leon and Chen, Jieyang and Li, Jiajia
+             and Liu, Xu and Tallent, Nathan R. and Barker, Kevin J.},
+  title   = {Evaluating Modern {GPU} Interconnect: {PCIe}, {NVLink},
+             {NV-SLI}, {NVSwitch} and {GPUDirect}},
+  journal = {IEEE Transactions on Parallel and Distributed Systems},
+  volume  = {31},
+  number  = {1},
+  pages   = {94--110},
+  year    = {2020},
+  doi     = {10.1109/TPDS.2019.2928289}
+}
+
+@misc{shoeybi2019megatron,
+  author       = {Shoeybi, Mohammad and Patwary, Mostofa and Puri, Raul and
+                  LeGresley, Patrick and Casper, Jared and Catanzaro, Bryan},
+  title        = {{Megatron-LM}: Training Multi-Billion Parameter Language
+                  Models Using Model Parallelism},
+  year         = {2019},
+  eprint       = {1909.08053},
+  archivePrefix= {arXiv},
+  primaryClass = {cs.CL}
+}
+
+@inproceedings{narayanan2021efficient,
+  author    = {Narayanan, Deepak and Shoeybi, Mohammad and Casper, Jared and
+               LeGresley, Patrick and Patwary, Mostofa and
+               Korthikanti, Vijay and Vainbrand, Dmitri and
+               Kashinkunti, Prethvi and Bernauer, Julie and Catanzaro, Bryan and
+               Phanishayee, Amar and Zaharia, Matei},
+  title     = {Efficient Large-Scale Language Model Training on {GPU} Clusters
+               Using {Megatron-LM}},
+  booktitle = {Proceedings of the International Conference for High Performance
+               Computing, Networking, Storage and Analysis (SC)},
+  pages     = {1--15},
+  year      = {2021},
+  doi       = {10.1145/3458817.3476209}
+}
+
+
+% ---------------------------------------------------------------------------
+% Vendor reference documentation and architecture whitepapers
+%
+% These are cited for programming-model semantics and for architectural
+% parameters that only the vendor publishes. Access dates are recorded because
+% the online documents are revised in place.
+% ---------------------------------------------------------------------------
+
+@manual{nvidia_cuda_guide,
+  author       = {{NVIDIA Corporation}},
+  title        = {{CUDA} {C++} Programming Guide},
+  organization = {NVIDIA Corporation},
+  edition      = {Release 12.x},
+  year         = {2024},
+  url          = {https://docs.nvidia.com/cuda/cuda-c-programming-guide/},
+  note         = {Accessed 2026}
+}
+
+@manual{nvidia_best_practices,
+  author       = {{NVIDIA Corporation}},
+  title        = {{CUDA} {C++} Best Practices Guide},
+  organization = {NVIDIA Corporation},
+  edition      = {Release 12.x},
+  year         = {2024},
+  url          = {https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/},
+  note         = {Accessed 2026}
+}
+
+@manual{nvidia_ptx,
+  author       = {{NVIDIA Corporation}},
+  title        = {Parallel Thread Execution {ISA} Application Guide},
+  organization = {NVIDIA Corporation},
+  edition      = {Version 8.x},
+  year         = {2024},
+  url          = {https://docs.nvidia.com/cuda/parallel-thread-execution/},
+  note         = {Accessed 2026}
+}
+
+@manual{nvidia_cublas,
+  author       = {{NVIDIA Corporation}},
+  title        = {{cuBLAS} Library User Guide},
+  organization = {NVIDIA Corporation},
+  year         = {2024},
+  url          = {https://docs.nvidia.com/cuda/cublas/},
+  note         = {Accessed 2026}
+}
+
+@manual{nvidia_cutlass,
+  author       = {{NVIDIA Corporation}},
+  title        = {{CUTLASS}: {CUDA} Templates for Linear Algebra Subroutines},
+  organization = {NVIDIA Corporation},
+  year         = {2024},
+  url          = {https://github.com/NVIDIA/cutlass},
+  note         = {Official documentation and source; accessed 2026}
+}
+
+@manual{nvidia_nsight_compute,
+  author       = {{NVIDIA Corporation}},
+  title        = {{Nsight} {Compute} Kernel Profiling Guide},
+  organization = {NVIDIA Corporation},
+  year         = {2024},
+  url          = {https://docs.nvidia.com/nsight-compute/ProfilingGuide/},
+  note         = {Accessed 2026}
+}
+
+@manual{nvidia_nccl,
+  author       = {{NVIDIA Corporation}},
+  title        = {{NVIDIA} Collective Communications Library ({NCCL})
+                  Developer Guide},
+  organization = {NVIDIA Corporation},
+  year         = {2024},
+  url          = {https://docs.nvidia.com/deeplearning/nccl/user-guide/},
+  note         = {Accessed 2026}
+}
+
+@techreport{nvidia_fermi_whitepaper,
+  author      = {{NVIDIA Corporation}},
+  title       = {{NVIDIA}'s Next Generation {CUDA} Compute Architecture:
+                 {Fermi}},
+  institution = {NVIDIA Corporation},
+  year        = {2009},
+  type        = {Whitepaper}
+}
+
+@techreport{nvidia_kepler_whitepaper,
+  author      = {{NVIDIA Corporation}},
+  title       = {{NVIDIA}'s Next Generation {CUDA} Compute Architecture:
+                 {Kepler} {GK110}},
+  institution = {NVIDIA Corporation},
+  year        = {2012},
+  type        = {Whitepaper}
+}
+
+@techreport{nvidia_volta_whitepaper,
+  author      = {{NVIDIA Corporation}},
+  title       = {{NVIDIA} {Tesla} {V100} {GPU} Architecture},
+  institution = {NVIDIA Corporation},
+  year        = {2017},
+  type        = {Whitepaper},
+  number      = {WP-08608-001\_v1.1}
+}
+
+@techreport{nvidia_turing_whitepaper,
+  author      = {{NVIDIA Corporation}},
+  title       = {{NVIDIA} {Turing} {GPU} Architecture: Graphics Reinvented},
+  institution = {NVIDIA Corporation},
+  year        = {2018},
+  type        = {Whitepaper},
+  number      = {WP-09183-001\_v01}
+}
+
+@techreport{nvidia_ampere_whitepaper,
+  author      = {{NVIDIA Corporation}},
+  title       = {{NVIDIA} {A100} Tensor Core {GPU} Architecture},
+  institution = {NVIDIA Corporation},
+  year        = {2020},
+  type        = {Whitepaper},
+  number      = {v1.0}
+}
+
+@techreport{nvidia_hopper_whitepaper,
+  author      = {{NVIDIA Corporation}},
+  title       = {{NVIDIA} {H100} Tensor Core {GPU} Architecture},
+  institution = {NVIDIA Corporation},
+  year        = {2022},
+  type        = {Whitepaper}
+}
+
+@manual{intel_sdm,
+  author       = {{Intel Corporation}},
+  title        = {{Intel} 64 and {IA-32} Architectures Software Developer's
+                  Manual},
+  organization = {Intel Corporation},
+  year         = {2024},
+  note         = {Volume 1, Chapters 10--15: {SSE} and {AVX} extensions}
+}
+
+@manual{arm_sve,
+  author       = {{Arm Limited}},
+  title        = {{Arm} Architecture Reference Manual Supplement: The Scalable
+                  Vector Extension ({SVE})},
+  organization = {Arm Limited},
+  year         = {2021},
+  note         = {Document DDI 0584}
+}

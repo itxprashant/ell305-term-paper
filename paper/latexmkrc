@@ -1,0 +1,7 @@
+# latexmk configuration for the ELL305 term paper.
+$pdf_mode = 1;                 # pdflatex
+$bibtex_use = 2;               # run bibtex, and clean .bbl on cleanall
+$max_repeat = 6;               # figure-dense document: let references settle
+$pdflatex = 'pdflatex -interaction=nonstopmode -halt-on-error -file-line-error %O %S';
+$clean_ext = 'bbl nav out snm synctex.gz run.xml fls fdb_latexmk lof lot loe';
+@default_files = ('main.tex');

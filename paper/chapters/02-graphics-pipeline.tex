@@ -1,0 +1,1000 @@
+% ---------------------------------------------------------------------------
+% Chapter 2 -- The graphics pipeline and its ancestry       budget: 14 pages
+% ---------------------------------------------------------------------------
+\chapter{The Graphics Pipeline and Its Fixed-Function Ancestry}
+\label{ch:graphics-pipeline}
+
+\textbookmap{Primary: \bcaapp{B}, \bca{B.1}, \bca{B.1.1}, \bca{B.1.2},
+\bca{B.1.3}, \bca{B.2}, \bca{B.2.1}, \bca{B.2.2}, \bca{B.2.3} of \bcabook{}
+\citep{sarangi2022bca}. Secondary: \hpsix, \bca{4.4}.}
+
+The general-purpose GPU was not designed. It was the residue of a scheduling
+failure. Through the late 1990s and early 2000s the rendering pipeline was
+implemented as a chain of physically distinct hardware stages, each sized at
+design time for an assumed mix of work. That sizing is a bet on the shape of
+the scene, and every bet of that kind is lost by some workload. The fix was to
+stop partitioning the silicon by function and start partitioning it by demand:
+build one array of identical programmable floating-point processors and let a
+hardware scheduler decide, cycle by cycle, which pipeline stage each processor
+is currently serving. Once that array existed, exposing it to non-graphics
+programs cost almost nothing.
+
+This chapter makes that argument in order. \Cref{sec:ch2-rendering} states what
+the pipeline actually computes and why its dataflow suits hardware.
+\Cref{sec:ch2-asymmetry} derives the load imbalance that killed the partitioned
+design. \Cref{sec:ch2-programmability} traces programmability arriving stage by
+stage until the instruction sets converged. \Cref{sec:ch2-gpgpu} describes the
+period when general computation had to be disguised as rendering.
+\Cref{sec:ch2-tesla} describes the unified machine that resulted, and
+\Cref{sec:ch2-accident} names the price it charges, which is the subject of the
+rest of the paper.
+
+\begin{keypoint}{The argument of this chapter}
+Unification was a load-balancing decision, not a compute-market decision. The
+same property that makes a unified array cheap for graphics --- one instruction
+fetch amortised over many identical lanes --- is exactly the property that
+withdraws the guarantee of independent control flow per lane. General-purpose
+GPU computing is a by-product of solving a rendering problem, and it inherits
+that rendering solution's constraint.
+\end{keypoint}
+
+% ===========================================================================
+\section{What rendering actually computes}
+\label{sec:ch2-rendering}
+
+Rasterisation rendering answers one question per screen pixel: what colour is
+visible here? It answers it not by searching the scene from the pixel outwards,
+but by pushing geometry forwards through a fixed sequence of transformations
+until geometry becomes pixels. \Cref{fig:ch2-logical-pipeline} shows the logical
+stages, which follow the presentation in \bca{B.1.1} and \bca{B.1.2} of
+\bcabook{} \citep{sarangi2022bca}.
+
+The chain begins with vertices, each carrying a position in object space plus
+attributes such as a normal, a colour and one or more texture coordinates.
+Vertex transformation applies the model, view and projection matrices to place
+the vertex in clip space, and lighting evaluates a reflectance model at the
+vertex. Primitive assembly gathers transformed vertices into triangles, discards
+triangles facing away from the viewer, and clips those crossing the view
+frustum. Rasterisation then converts each surviving triangle into the set of
+fragments whose sample points it covers, interpolating every vertex attribute
+across the triangle interior. Fragment shading computes a colour for each
+fragment, typically by fetching and filtering texture samples. Finally the
+raster operations stage tests each fragment against the depth buffer, blends the
+survivor into the framebuffer, and the frame is scanned out.
+
+Three properties of this chain make it unusually good hardware.
+
+\emph{It streams.} Data enters at one end and leaves at the other. Each stage
+consumes a bounded window of its input and produces output that the next stage
+consumes. No stage needs random access to its own history, so the storage
+between stages is a queue, not a memory.
+
+\emph{It has no feedback.} No later stage sends information back to an earlier
+one. Depth testing appears to be a counter-example, since it consults the depth
+buffer, but the consultation is per-fragment and per-sample and never alters the
+geometry that has already been processed. A directed acyclic dataflow can be
+pipelined without hazard logic, without stall propagation, and without the
+speculation machinery that dominates a superscalar core.
+
+\emph{Its elements are independent.} Two vertices are transformed by the same
+matrix and never observe each other. Two fragments belonging to different
+triangles compete only at the framebuffer, and that competition is resolved by a
+fixed, associative and (for opaque geometry) commutative depth test. The
+dependence structure is therefore not a graph to be analysed but a fact known at
+design time, which is why a graphics pipeline can be replicated without a
+coherence protocol.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[node distance=4.6mm and 0mm]
+  \node[memblk, minimum width=48mm] (vfetch)
+       {Vertex fetch: index and attribute arrays};
+  \node[alublk, minimum width=48mm, below=of vfetch] (vshade)
+       {Vertex transformation and lighting\\
+        \textit{model--view--projection, per-vertex shading}};
+  \node[ctrlblk, minimum width=48mm, below=of vshade] (asm)
+       {Primitive assembly, back-face culling, clipping};
+  \node[ctrlblk, minimum width=48mm, below=of asm] (rast)
+       {Rasterisation and attribute interpolation};
+  \node[alublk, minimum width=48mm, below=of rast] (fshade)
+       {Fragment (pixel) shading};
+  \node[alublk, minimum width=48mm, below=of fshade] (rop)
+       {Raster operations: depth test, stencil, blend};
+  \node[memblk, minimum width=48mm, below=of rop] (fb)
+       {Framebuffer};
+
+  \foreach \a/\b in {vfetch/vshade, vshade/asm, asm/rast,
+                     rast/fshade, fshade/rop, rop/fb}
+    \draw[dataflow] (\a) -- (\b);
+
+  \node[memblk, minimum width=25mm, right=11mm of fshade] (tex)
+       {Texture unit:\\ address, filter, cache};
+  \draw[dataflow] (tex) -- (fshade);
+
+  % element counts for the worked example of Section 2.1
+  \node[note, anchor=east, xshift=-5mm] at (vfetch.west)  {$1.0\times10^{5}$\\ vertices};
+  \node[note, anchor=east, xshift=-5mm] at (asm.west)     {$1.0\times10^{5}$\\ triangles};
+  \node[note, anchor=east, xshift=-5mm] at (fshade.west)  {$8.3\times10^{6}$\\ fragments};
+  \node[note, anchor=east, xshift=-5mm] at (fb.west)      {$2.1\times10^{6}$\\ pixels};
+
+  \draw[brace] ([xshift=8mm]rast.east) -- ([xshift=8mm]fshade.east);
+  \node[note, anchor=west, text=simtred!70!black]
+       at ([xshift=10mm,yshift=3mm]rast.east)
+       {fan-out\\ $\approx 83\times$};
+\end{tikzpicture}
+\caption[The rendering dataflow runs in one direction with no feedback, so every stage can be\,\ldots]{The rendering dataflow runs in one direction with no feedback, so
+every stage can be pipelined without hazard logic; the element counts on the
+left, derived in \cref{sec:ch2-rendering}, show that the fan-out at
+rasterisation is what makes the fragment stage, and not the vertex stage, the
+natural place to spend transistors.}
+\label{fig:ch2-logical-pipeline}
+\end{figure}
+
+\subsection{The fan-out, quantified}
+
+The stages do not see comparable amounts of work, and the disparity is not
+marginal. Assume a frame of $1920\times1080$ pixels, a scene of $10^{5}$
+triangles, an indexed mesh whose vertex cache amortises the three vertices of a
+triangle down to one new vertex per triangle, a depth complexity of $4$ (every
+pixel is covered by four fragments before the visible one wins), and a target
+of $60$ frames per second. Then per frame
+
+\begin{equation}
+  \label{eq:ch2-fanout}
+  \begin{aligned}
+    \text{vertices}  &= 10^{5},\\
+    \text{pixels}    &= 1920\times1080 = 2\,073\,600,\\
+    \text{fragments} &= 4\times 2\,073\,600 = 8\,294\,400,
+  \end{aligned}
+\end{equation}
+
+so the fragment stage sees $8\,294\,400 / 10^{5} \approx 83$ times as many
+elements as the vertex stage. At $60$ frames per second that is
+$6.0\times10^{6}$ vertices and $4.98\times10^{8}$ fragments per second.
+\Cref{fig:ch2-element-counts} plots the cascade and \cref{tab:ch2-stages}
+summarises what each stage does with its elements. Every number in this
+subsection is derived from the stated assumptions; none is measured, and none is
+quoted from a vendor.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  symbolic x coords={Vertices, Triangles, Fragments, Pixels written},
+  xtick=data,
+  ymode=log,
+  log origin=infty,
+  ymin=1e4, ymax=1e8,
+  bar width=16pt,
+  ylabel={Elements per frame},
+  xlabel={Pipeline stage},
+  x tick label style={font=\sffamily\scriptsize, rotate=18, anchor=north east},
+  nodes near coords={\pgfmathprintnumber[sci, sci zerofill, precision=1]{\pgfplotspointmeta}},
+  every node near coord/.append style={font=\sffamily\tiny},
+]
+\addplot[draw=simtorange, fill=simtorange!30] coordinates {
+  (Vertices, 1.0e5) (Triangles, 1.0e5)
+  (Fragments, 8.2944e6) (Pixels written, 2.0736e6)};
+\end{axis}
+\end{tikzpicture}
+\caption[On the logarithmic scale the disparity is close to two orders of magnitude, which is why a\,\ldots]{On the logarithmic scale the disparity is close to two orders of
+magnitude, which is why a fixed-function design that dedicates equal silicon to
+the vertex and fragment stages would be badly mis-proportioned; the counts come
+from \cref{eq:ch2-fanout} and not from measurement.}
+\label{fig:ch2-element-counts}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption[The stages differ not only in element count but in arithmetic character and memory\,\ldots]{The stages differ not only in element count but in arithmetic
+character and memory behaviour, so a designer partitioning silicon by stage must
+also choose two different datapaths; the ``2001 status'' column shows how little
+of the pipeline was under programmer control when programmability began.}
+\label{tab:ch2-stages}
+\small
+\begin{tabularx}{\linewidth}{@{}l r l X@{}}
+\toprule
+\textbf{Stage} & \textbf{Elements/frame} & \textbf{2001 status} &
+\textbf{Dominant demand} \\
+\midrule
+Vertex fetch          & $1.0\times10^{5}$ & fixed      & Strided reads of attribute arrays \\
+Vertex transform      & $1.0\times10^{5}$ & programmable & Dense $4\times4$ matrix products; precise floating point \\
+Primitive assembly    & $1.0\times10^{5}$ & fixed      & Comparison, clipping against six planes \\
+Rasterisation         & $1.0\times10^{5}$ in & fixed   & Edge-function evaluation; produces the fan-out \\
+Fragment shading      & $8.3\times10^{6}$ & fixed      & Texture address, filter, short arithmetic \\
+Raster operations     & $8.3\times10^{6}$ & fixed      & Read--modify--write of depth and colour \\
+Framebuffer           & $2.1\times10^{6}$ & fixed      & Bandwidth, not arithmetic \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ===========================================================================
+\section{The asymmetry that broke the fixed pipeline}
+\label{sec:ch2-asymmetry}
+
+The two programmable stages want different machines. A vertex is processed once
+and its result propagates to every fragment that the triangle generates, so an
+error there is visible over a large screen area; vertex work is therefore
+dominated by dense matrix arithmetic at full floating-point precision. A
+fragment is one sample of one surface, its result is often blended with others,
+and its work is dominated by texture addressing and filtering rather than by
+arithmetic. Early programmable hardware accordingly built two physically
+distinct arrays with two different datapaths, in roughly a one-to-three ratio of
+vertex to fragment units \citep{lindholm2001vertexengine, montrym2005geforce6800}.
+
+That ratio is a prediction. It asserts that the average triangle in the average
+scene will keep both arrays busy at once. We can price the prediction exactly.
+
+\subsection{A worked model of the split machine}
+
+Consider a hypothetical partitioned GPU with $V$ vertex units and $F$ fragment
+units, $N = V + F$ units in total. Each unit retires one element per cycle.
+Let $v$ be the number of vertices a triangle costs after vertex-cache reuse and
+let $a$ be the number of fragments the triangle covers. The two arrays run
+concurrently, so the time to retire one triangle is set by the slower array:
+
+\begin{equation}
+  \label{eq:ch2-split-time}
+  t_{\mathrm{split}}(a) \;=\; \max\!\left(\frac{v}{V},\ \frac{a}{F}\right)
+  \quad\text{cycles per triangle.}
+\end{equation}
+
+A unified machine of the same $N$ units, each able to execute either kind of
+program, sees only a pool of $v + a$ elements and no partition wall:
+
+\begin{equation}
+  \label{eq:ch2-unified-time}
+  t_{\mathrm{unif}}(a) \;=\; \frac{v + a}{N}
+  \quad\text{cycles per triangle.}
+\end{equation}
+
+Define the efficiency of the split machine as the fraction of the unified
+machine's throughput that it achieves at equal transistor count:
+
+\begin{equation}
+  \label{eq:ch2-efficiency}
+  E(a) \;=\; \frac{t_{\mathrm{unif}}(a)}{t_{\mathrm{split}}(a)}
+       \;=\; \frac{(v+a)/N}{\max(v/V,\ a/F)} .
+\end{equation}
+
+The two arrays are exactly balanced when $v/V = a/F$, that is, at the triangle
+size
+
+\begin{equation}
+  \label{eq:ch2-balance}
+  a^{\star} \;=\; \frac{vF}{V}.
+\end{equation}
+
+Now instantiate. Take $V = 6$, $F = 18$ (the one-to-three ratio), $N = 24$, and
+$v = 1$ amortised vertex per triangle. \Cref{eq:ch2-balance} gives
+$a^{\star} = 1\cdot 18/6 = 3$: this machine is tuned for triangles covering
+exactly three fragments. The design ratio is not a neutral engineering choice.
+It is a hard-wired assumption about triangle size, and it is correct at one
+point only.
+
+\paragraph{Large triangles, $a = 300$.} Vertex time is $1/6 = 0.167$ cycles per
+triangle; fragment time is $300/18 = 16.667$ cycles. The fragment array is the
+bound, so $t_{\mathrm{split}} = 16.667$. The vertex array is busy for
+$0.167/16.667 = 1.0\%$ of that interval and idle for the other $99\%$. The
+unified machine needs $(1+300)/24 = 12.542$ cycles, so
+$E(300) = 12.542/16.667 = 0.7525$. Six of twenty-four units --- one quarter of
+the die area assigned to shading --- contribute essentially nothing.
+
+\paragraph{Sub-pixel triangles, $a = 1$.} Now vertex time is still $0.167$
+cycles but fragment time is $1/18 = 0.056$ cycles, so the vertex array is the
+bound and $t_{\mathrm{split}} = 0.167$. The fragment array is busy
+$0.056/0.167 = 33.3\%$ of the time. The unified machine needs
+$(1+1)/24 = 0.083$ cycles, so $E(1) = 0.083/0.167 = 0.50$. The partitioned
+machine has halved itself.
+
+\Cref{tab:ch2-split-arithmetic} collects the arithmetic,
+\cref{fig:ch2-utilisation} plots the utilisation of each array as triangle size
+sweeps, and \cref{fig:ch2-efficiency} plots $E(a)$ itself.
+\Cref{fig:ch2-split-vs-unified} draws the same result as silicon, with the idle
+units in grey.
+
+\begin{table}[tbp]
+\centering
+\caption[Worked evaluation of \cref{eq:ch2-split-time,eq:ch2-unified-time,eq:ch2-efficiency}\,\ldots]{Worked evaluation of \cref{eq:ch2-split-time,eq:ch2-unified-time,%
+eq:ch2-efficiency} for $V=6$, $F=18$, $N=24$, $v=1$: the partitioned machine
+matches a unified machine of equal size at exactly one triangle size and loses
+between a quarter and a half of its throughput everywhere else.}
+\label{tab:ch2-split-arithmetic}
+\small
+\begin{tabular}{@{}l r r r r r r@{}}
+\toprule
+\textbf{Workload} & $a$ & $v/V$ & $a/F$ & $t_{\mathrm{split}}$ &
+$t_{\mathrm{unif}}$ & $E(a)$ \\
+\midrule
+Sub-pixel triangles & $1$   & $0.167$ & $0.056$  & $0.167$  & $0.083$  & $0.500$ \\
+Balance point       & $3$   & $0.167$ & $0.167$  & $0.167$  & $0.167$  & $1.000$ \\
+Small triangles     & $10$  & $0.167$ & $0.556$  & $0.556$  & $0.458$  & $0.825$ \\
+Medium triangles    & $30$  & $0.167$ & $1.667$  & $1.667$  & $1.292$  & $0.775$ \\
+Large triangles     & $100$ & $0.167$ & $5.556$  & $5.556$  & $4.208$  & $0.758$ \\
+Full-screen quads   & $300$ & $0.167$ & $16.667$ & $16.667$ & $12.542$ & $0.753$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  symbolic x coords={1,3,10,30,100,300},
+  xtick=data,
+  ymin=0, ymax=125,
+  bar width=7pt,
+  xlabel={Fragments covered per triangle, $a$},
+  ylabel={Array utilisation (\%)},
+  legend pos=north east,
+  nodes near coords={\pgfmathprintnumber[precision=0]{\pgfplotspointmeta}},
+  every node near coord/.append style={font=\sffamily\tiny, rotate=90, anchor=west},
+]
+\addplot[draw=simtorange, fill=simtorange!35] coordinates {
+  (1,100) (3,100) (10,30) (30,10) (100,3) (300,1)};
+\addplot[draw=simtblue, fill=simtblue!35] coordinates {
+  (1,33.3) (3,100) (10,100) (30,100) (100,100) (300,100)};
+\legend{Vertex array (arithmetic-bound), Fragment array (texture-bound)}
+\end{axis}
+\end{tikzpicture}
+\caption[Away from the design point $a^{\star}=3$ one array always runs at $100\%$ and the other\,\ldots]{Away from the design point $a^{\star}=3$ one array always runs at
+$100\%$ and the other collapses, so the partitioned machine never has both kinds
+of unit busy except by coincidence; the vertex array is drawn in the arithmetic
+colour and the fragment array in the memory colour because that is what each
+stage is limited by.}
+\label{fig:ch2-utilisation}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xmode=log,
+  log basis x=10,
+  xmin=0.8, xmax=400,
+  ymin=40, ymax=110,
+  xlabel={Fragments covered per triangle, $a$ (log scale)},
+  ylabel={Split-machine efficiency $E(a)$ (\%)},
+  legend pos=south east,
+]
+\addplot[draw=simtred, mark=*, mark size=1.6pt] coordinates {
+  (1,50.0) (2,75.0) (3,100.0) (5,90.0) (10,82.5)
+  (20,78.75) (50,76.5) (100,75.75) (300,75.25)};
+\addlegendentry{$E(a)$ from \cref{eq:ch2-efficiency}}
+\addplot[draw=simtgray, dashed, mark=none, forget plot] coordinates {(0.8,75) (400,75)};
+\node[note, anchor=south west] at (axis cs:1.2,75.6) {asymptote $F/N = 75\%$};
+\node[note, anchor=south, text=simtgreen!60!black] at (axis cs:3,101) {design point};
+\end{axis}
+\end{tikzpicture}
+\caption[The split machine touches parity with a unified machine of equal size at a single triangle\,\ldots]{The split machine touches parity with a unified machine of equal size
+at a single triangle size and decays to the ratio $F/N$ for large triangles, so
+no choice of $V{:}F$ can be right for a whole frame, let alone for a whole
+market of applications.}
+\label{fig:ch2-efficiency}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=5.6mm, y=5.6mm]
+  % (a) split machine, large triangles
+  \node[hdr, anchor=west] at (0,0) {(a) Split machine, $a=300$: vertex array starved};
+  \node[lbl, anchor=east] at (-0.3,-1.0) {V};
+  \foreach \i in {0,...,5}  {\node[inactivecell] at (\i+0.5,-1.0) {};}
+  \node[lbl, anchor=east] at (-0.3,-1.9) {F};
+  \foreach \i in {0,...,17} {\node[activecell] at (\i+0.5,-1.9) {};}
+
+  % (b) split machine, sub-pixel triangles
+  \node[hdr, anchor=west] at (0,-3.3) {(b) Split machine, $a=1$: fragment array starved};
+  \node[lbl, anchor=east] at (-0.3,-4.3) {V};
+  \foreach \i in {0,...,5}  {\node[activecell] at (\i+0.5,-4.3) {};}
+  \node[lbl, anchor=east] at (-0.3,-5.2) {F};
+  \foreach \i in {0,...,5}  {\node[activecell] at (\i+0.5,-5.2) {};}
+  \foreach \i in {6,...,17} {\node[inactivecell] at (\i+0.5,-5.2) {};}
+
+  % (c) unified array
+  \node[hdr, anchor=west] at (0,-6.6) {(c) Unified array of 24 processors: either workload};
+  \node[lbl, anchor=east] at (-0.3,-7.6) {U};
+  \foreach \i in {0,...,11} {\node[activecell] at (\i+0.5,-7.6) {};}
+  \node[lbl, anchor=east] at (-0.3,-8.5) {U};
+  \foreach \i in {0,...,11} {\node[activecell] at (\i+0.5,-8.5) {};}
+
+  \node[note, anchor=west] at (18.6,-1.45) {$E = 0.753$};
+  \node[note, anchor=west] at (18.6,-4.75) {$E = 0.500$};
+  \node[note, anchor=west] at (18.6,-8.05) {$E = 1$ by definition};
+\end{tikzpicture}
+\caption[Grey units are idle: the partitioned design pays for silicon that the current scene cannot\,\ldots]{Grey units are idle: the partitioned design pays for silicon that the
+current scene cannot use, and which of the two arrays is wasted flips with
+triangle size, so the waste cannot be removed by choosing a better fixed ratio.}
+\label{fig:ch2-split-vs-unified}
+\end{figure}
+
+\subsection{Why the imbalance is unavoidable}
+
+Two objections suggest themselves and both fail. The first is that a designer
+could simply measure the triangle-size distribution of contemporary games and
+pick the ratio accordingly. This works until the next title ships. Terrain and
+skyboxes are large-triangle work; a densely tessellated character model is
+small-triangle work; a post-processing pass is one full-screen quad and is
+purely fragment work with $a$ in the millions. These coexist inside a single
+frame, so even a perfectly tuned ratio is wrong for most of the frame's
+duration.
+
+The second objection is that buffering between the stages should absorb the
+mismatch. It absorbs jitter, not a sustained rate difference. If the fragment
+array is the bottleneck for a phase lasting thousands of cycles, the queue in
+front of it fills, back-pressure stalls the vertex array, and the vertex array
+idles for the whole phase regardless of queue depth. Queues convert a
+rate mismatch into a latency, and then the rate mismatch reappears.
+
+What both objections concede is the real point: the throughput of a partitioned
+machine is set by its worst-matched stage, and the only structural remedy is to
+remove the partition.
+
+% ===========================================================================
+\section{Programmability arrived one stage at a time}
+\label{sec:ch2-programmability}
+
+Programmability entered the pipeline where the elements were fewest and the
+arithmetic most regular. The user-programmable vertex engine
+\citep{lindholm2001vertexengine} replaced the fixed transform-and-lighting block
+with a small processor executing a short, straight-line program over a
+four-component floating-point register file, with no branches and a fixed
+instruction budget. The restrictions were deliberate: a bounded, branch-free
+program has a bounded execution time, so the stage's throughput remains
+predictable and the pipeline behind it never starves in an unforeseeable way.
+
+Fragment programmability followed and immediately made the split ratio worse.
+Once fragments could run real programs, applications began moving shading work
+from the vertex stage to the fragment stage --- per-pixel lighting instead of
+per-vertex --- which pushed $a$ upwards in the model of
+\cref{sec:ch2-asymmetry} and drove the vertex array further into idleness. By
+the generation described in \citet{montrym2005geforce6800} the two arrays were
+both fully programmable, both floating-point, and still separate.
+
+The Direct3D~10 model \citep{blythe2006d3d10} was the point at which separation
+stopped paying. It defined a common shader core: one instruction set, one
+resource-binding model, one set of numeric rules shared across vertex, geometry
+and pixel shaders, together with a new geometry-shader stage that operates on
+whole primitives and can emit or discard them. Once the three shader types are
+specified to compute the same functions on the same data types, two different
+implementations of the same specification are redundant.
+\Cref{tab:ch2-shader-models} traces the convergence.
+
+The economic argument is stated directly by the Tesla designers: the cost of
+designing, verifying and physically implementing a processor is paid once per
+distinct processor, so a single unified processor replicated $N$ times is
+cheaper to build and easier to load-balance than two specialised processors
+replicated $V$ and $F$ times, provided the union of their requirements does not
+inflate the unified design too far \citep{lindholm2008tesla}. Direct3D~10 is
+what made that proviso true, because it shrank the union of requirements to
+approximately their intersection.
+
+\begin{table}[tbp]
+\centering
+\caption[The shader-model sequence is a convergence, not merely an expansion: each generation\,\ldots]{The shader-model sequence is a convergence, not merely an expansion:
+each generation narrows the difference between what a vertex program and a
+fragment program can express, and by the common shader core of Direct3D~10 the
+difference is small enough that separate hardware for the two stages is a cost
+without a benefit.}
+\label{tab:ch2-shader-models}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Generation} & \textbf{Reference} & \textbf{What it added, and what still differed} \\
+\midrule
+Fixed function &
+\citep{dally2021gpuevolution} &
+Configurable state only: matrices, light parameters, blend modes. Vertex and
+fragment paths share nothing. \\
+\addlinespace
+Programmable vertex stage &
+\citep{lindholm2001vertexengine} &
+Short branch-free floating-point vertex programs with a bounded instruction
+count. The fragment stage remains a configurable texture-combiner network. \\
+\addlinespace
+Programmable both stages &
+\citep{montrym2005geforce6800} &
+Floating-point fragment programs, longer shaders, dynamic branching and
+multiple render targets. Two separate arrays, distinct instruction sets and
+different precision rules. \\
+\addlinespace
+Common shader core (Direct3D~10) &
+\citep{blythe2006d3d10} &
+One instruction set and one resource model for vertex, geometry and pixel
+shaders; integer operations; a geometry stage that emits primitives. The
+remaining difference between stages is which inputs they are handed. \\
+\addlinespace
+Unified hardware (Tesla) &
+\citep{lindholm2008tesla} &
+One array of processors executes all three shader types under a hardware work
+distributor. Stage balance becomes a scheduling decision at run time. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=15.5mm, y=1cm]
+  \draw[timeaxis] (-0.3,0) -- (7.3,0);
+  \foreach \x/\yr in {0/1995, 1/1998, 2/2001, 3/2004, 4/2005, 5/2006, 6/2008, 7/2010}
+    {\draw[draw=simtgray] (\x,-0.12) -- (\x,0.12);
+     \node[note, anchor=north] at (\x,-0.18) {\yr};}
+
+  \node[blk, anchor=south, minimum width=24mm, yshift=3mm] at (0,0)
+       {Fixed-function\\ transform and\\ rasterisation};
+  \node[ctrlblk, anchor=north, minimum width=24mm, yshift=-9mm] at (2,0)
+       {Programmable\\ vertex engine};
+  \node[memblk, anchor=south, minimum width=24mm, yshift=3mm] at (3,0)
+       {Brook: streams\\ on graphics\\ hardware};
+  \node[alublk, anchor=north, minimum width=24mm, yshift=-9mm] at (4,0)
+       {Separate vertex\\ and fragment\\ arrays};
+  \node[ctrlblk, anchor=south, minimum width=24mm, yshift=3mm] at (5,0)
+       {Direct3D 10\\ common\\ shader core};
+  \node[okblk, anchor=north, minimum width=24mm, yshift=-9mm] at (6,0)
+       {Tesla: unified\\ array plus CUDA};
+  \node[netblk, anchor=south, minimum width=24mm, yshift=3mm] at (7,0)
+       {GPU computing\\ as a stated\\ product goal};
+
+  \foreach \x in {0,2,3,4,5,6,7} \fill[simtgray] (\x,0) circle (1.4pt);
+\end{tikzpicture}
+\caption[Read left to right, the sequence shows programmability spreading stage by stage and then\,\ldots]{Read left to right, the sequence shows programmability spreading
+stage by stage and then the stages collapsing into one array, so unification is
+the endpoint of a graphics argument rather than the start of a compute one;
+positions are the publication years of the cited primary sources
+\citep{lindholm2001vertexengine, buck2004brook, montrym2005geforce6800,
+blythe2006d3d10, lindholm2008tesla, nickolls2010gpuera, dally2021gpuevolution},
+not product ship dates, and the axis is ordered by year rather than drawn to
+scale.}
+\label{fig:ch2-timeline}
+\end{figure}
+
+% ===========================================================================
+\section{The GPGPU interregnum}
+\label{sec:ch2-gpgpu}
+
+Between programmable fragment shading and a real compute API there was a period
+in which the hardware could already do general arithmetic but the only way to
+reach it was to lie to the graphics driver \citep{owens2007gpgpusurvey}. The
+translation was mechanical and universally the same. An array became a texture.
+A kernel became a fragment program. Invoking the kernel meant drawing a screen-
+aligned quadrilateral whose rasterisation produced exactly one fragment per
+output element. The output went to an off-screen render target, which was then
+bound as an input texture for the next step, so a multi-step algorithm became a
+sequence of render passes ping-ponging between two textures.
+
+\Cref{lst:ch2-reduction-raster} and \cref{lst:ch2-reduction-compute} show the
+same reduction expressed both ways, and \cref{fig:ch2-multipass} draws the pass
+structure. Reducing a $1024\times1024$ array by fetching four texels per
+fragment and halving each dimension per pass takes $\log_{2} 1024 = 10$ passes,
+and shades
+
+\begin{equation}
+  \label{eq:ch2-multipass}
+  \sum_{k=1}^{10}\left(\frac{1024}{2^{k}}\right)^{2}
+  = 512^{2} + 256^{2} + \cdots + 1^{2}
+  = 349\,525 \ \text{fragments,}
+\end{equation}
+
+each of which is a separate rasterised element carrying its own interpolated
+coordinates, with ten full round trips out to the framebuffer and back through
+the texture cache. Whether that is fast is not the point; the point is that ten
+driver-visible draw calls are the only vocabulary available for expressing one
+reduction.
+
+\begin{lstlisting}[
+  language=C++, caption={A reduction in the GPGPU-through-graphics idiom: the
+  kernel is a fragment program, the loop counter lives on the CPU, and each
+  iteration is a draw call whose output texture becomes the next iteration's
+  input. Nothing here can write to an address of its own choosing.},
+  label={lst:ch2-reduction-raster}]
+// ---- fragment program: one output element per rasterised fragment ----
+uniform sampler2D src;      // input array, disguised as a texture
+varying   vec2    uv;       // interpolated by the rasteriser, not computed
+void main() {
+  vec2 h = 0.5 * texelSize;
+  float s = texture2D(src, uv + vec2(-h.x, -h.y)).r
+          + texture2D(src, uv + vec2( h.x, -h.y)).r
+          + texture2D(src, uv + vec2(-h.x,  h.y)).r
+          + texture2D(src, uv + vec2( h.x,  h.y)).r;
+  gl_FragColor = vec4(s, 0.0, 0.0, 0.0);   // the ONLY legal write target
+}
+
+// ---- host side: the algorithm's control flow lives on the CPU ----
+for (int n = 1024; n > 1; n /= 2) {        // 10 passes for n = 1024
+  bindRenderTarget(dst, n/2, n/2);         // off-screen surface
+  bindTexture(src);
+  drawScreenAlignedQuad();                 // this IS the kernel launch
+  swap(src, dst);                          // ping-pong
+}
+\end{lstlisting}
+
+\begin{lstlisting}[
+  caption={The same reduction as a compute kernel. Scatter, a scratchpad shared
+  by cooperating threads, integer indexing and an explicit barrier replace the
+  render-pass machinery of \cref{lst:ch2-reduction-raster}; the control flow of
+  the algorithm has moved onto the device.},
+  label={lst:ch2-reduction-compute}]
+__global__ void reduce(const float* __restrict__ in, float* out, int n) {
+  __shared__ float s[256];                 // on-chip scratchpad: no analogue above
+  int tid = threadIdx.x;
+  int i   = blockIdx.x * blockDim.x * 2 + tid;
+  s[tid] = (i < n ? in[i] : 0.0f) + (i + blockDim.x < n ? in[i + blockDim.x] : 0.0f);
+  __syncthreads();                         // barrier: no analogue above
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) s[tid] += s[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) out[blockIdx.x] = s[0];    // scatter to a computed address
+}
+\end{lstlisting}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \node[memblk, minimum width=22mm, minimum height=13mm] (t0) at (0,0)
+       {$1024^{2}$\\ texture};
+  \node[ctrlblk, minimum width=13mm] (p1) at (2.1,0) {Pass 1\\ draw quad};
+  \node[memblk, minimum width=17mm, minimum height=10mm] (t1) at (4.0,0)
+       {$512^{2}$};
+  \node[ctrlblk, minimum width=13mm] (p2) at (5.8,0) {Pass 2\\ draw quad};
+  \node[memblk, minimum width=13mm, minimum height=8mm] (t2) at (7.4,0)
+       {$256^{2}$};
+  \node[note] (dots) at (8.8,0) {$\cdots$};
+  \node[ctrlblk, minimum width=13mm] (p10) at (10.3,0) {Pass 10\\ draw quad};
+  \node[okblk, minimum width=11mm, minimum height=7mm] (t10) at (12.1,0)
+       {$1^{2}$};
+
+  \foreach \a/\b in {t0/p1, p1/t1, t1/p2, p2/t2, t2/dots, dots/p10, p10/t10}
+    \draw[dataflow] (\a) -- (\b);
+
+  \node[note, anchor=north] at (6.0,-1.1)
+    {each pass is a driver-visible draw call; a full framebuffer round trip
+     separates consecutive passes};
+  \node[note, anchor=north, text=simtred!70!black] at (6.0,-1.9)
+    {total fragments shaded $= 349\,525$ from \cref{eq:ch2-multipass}};
+\end{tikzpicture}
+\caption[Expressing a reduction as rendering forces the tree to be unrolled into ten host-driven\,\ldots]{Expressing a reduction as rendering forces the tree to be unrolled
+into ten host-driven passes with the intermediate results going all the way out
+to memory, because the graphics abstraction offers no way for two elements
+in flight to communicate on chip.}
+\label{fig:ch2-multipass}
+\end{figure}
+
+Brook for GPUs \citep{buck2004brook} is the honest attempt to make this idiom a
+language. It gave the programmer streams and kernels rather than textures and
+fragment programs, and compiled them down to the graphics API. Its very
+existence is the argument for a compute API: a compiler was needed precisely
+because the underlying model was the wrong one, and the compiler could not
+manufacture capabilities the hardware interface did not expose.
+\Cref{tab:ch2-gpgpu-limits} lists what stayed out of reach. Those absences,
+rather than any performance figure, are what motivate the programming model of
+\cref{ch:cuda}.
+
+\begin{table}[tbp]
+\centering
+\caption[The GPGPU-through-graphics era failed on expressiveness rather than on speed: each row is a\,\ldots]{The GPGPU-through-graphics era failed on expressiveness rather than on
+speed: each row is a capability that ordinary sequential code assumes and the
+graphics interface withheld, and each is supplied by the compute model of
+\cref{ch:cuda}.}
+\label{tab:ch2-gpgpu-limits}
+\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+\textbf{Capability} & \textbf{Why the graphics path withheld it} &
+\textbf{Consequence for the programmer} \\
+\midrule
+Scatter &
+A fragment program writes only to the pixel the rasteriser assigned to it. &
+Histograms, sparse updates and sorting need reformulating as gather, or as a
+sequence of passes. \\
+\addlinespace
+Integer addressing &
+Addresses arrive as interpolated floating-point texture coordinates. &
+Index arithmetic must survive interpolation and rounding; exact indexing is
+fragile. \\
+\addlinespace
+On-chip communication &
+No storage is shared between fragments in flight. &
+Every partial result travels to the framebuffer and back, as in
+\cref{eq:ch2-multipass}. \\
+\addlinespace
+Barriers &
+The only synchronisation point is the end of a render pass. &
+Cooperative algorithms are cut into passes at every synchronisation. \\
+\addlinespace
+General control flow &
+Early shader models bound instruction counts and restricted branching. &
+Loops must be unrolled or hoisted to the host. \\
+\addlinespace
+A memory model &
+Aliasing between a bound texture and a render target is undefined. &
+Ping-pong buffering is mandatory even when in-place updating would suffice. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ===========================================================================
+\section{Tesla and the unified streaming multiprocessor}
+\label{sec:ch2-tesla}
+
+The 2006 Tesla architecture removed the partition
+\citep{lindholm2008tesla}, and its organisation is the one described in
+\bca{B.2}, \bca{B.2.1} and \bca{B.2.2} of \bcabook{}
+\citep{sarangi2022bca}. Instead of a vertex array and a fragment array, the chip
+carries a scalable array of identical multiprocessors, each a multithreaded
+processor with its own scheduler, register file and on-chip scratchpad. A
+hardware work distributor at the head of the chip accepts vertex, geometry and
+pixel work and assigns each batch to whichever multiprocessor has capacity.
+\Cref{fig:ch2-tesla-chip} shows the chip-level organisation and
+\cref{fig:ch2-work-distributor} shows the distribution decision on its own.
+
+The consequence is exactly the one derived in \cref{sec:ch2-asymmetry}. The
+ratio $V\!:\!F$ no longer exists in the hardware. It exists only as the
+instantaneous fraction of multiprocessors currently running vertex programs, and
+that fraction is recomputed continuously. The machine of
+\cref{fig:ch2-split-vs-unified}(c) is not a better-tuned partition; it has no
+partition to tune, so $E = 1$ holds for every triangle size by construction.
+
+Below the multiprocessor array, an on-chip interconnection network carries
+requests to a set of memory partitions. Each partition owns a slice of the
+address space, a level-two cache and its own DRAM channel, and the raster
+operation units --- depth test, stencil, colour blend --- sit at the partition
+rather than at the end of a per-stage pipe \citep{lindholm2008tesla}. This
+placement matters. Blending is a read--modify--write of the framebuffer, so
+performing it where the data already lives converts what would be chip-crossing
+traffic into a local operation, and it makes the framebuffer bandwidth of
+\cref{tab:ch2-stages} a property of the memory system rather than of the shader
+array. \Cref{tab:ch2-tesla-blocks} lists the blocks and their roles.
+\Cref{ch:memory} takes the memory side of this diagram apart in detail.
+
+The internals of one multiprocessor --- the warp scheduler, the lane
+organisation, the register-file structure, the scratchpad banking --- are the
+subject of \cref{ch:sm}, and we deliberately say nothing further about them
+here. This chapter's claim concerns only the chip-level decision to have one
+kind of processor instead of two.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \node[netblk, minimum width=32mm] (host) at (0,0) {Host interface (PCI Express)};
+  \node[ctrlblk, minimum width=112mm, minimum height=8mm] (wd) at (0,-1.1)
+       {Input assembler, vertex / geometry / pixel work distributors};
+  \draw[ctrlflow] (host) -- (wd);
+
+  \foreach \i/\x in {0/-5.0, 1/-3.6, 2/-2.2, 3/-0.8, 4/0.6, 5/2.0, 6/3.4, 7/4.8}
+    {\node[alublk, minimum width=12mm, minimum height=11mm] (sm\i) at (\x,-2.7)
+       {SM\\ \tiny\itshape see \cref{ch:sm}};
+     \draw[ctrlflow] (wd.south -| sm\i.north) -- (sm\i.north);}
+
+  \node[netblk, minimum width=112mm, minimum height=7mm] (net) at (0,-4.1)
+       {Interconnection network};
+  \foreach \i in {0,...,7} \draw[dataflow] (sm\i.south) -- (sm\i.south |- net.north);
+
+  \foreach \i/\x in {0/-4.3, 1/-2.6, 2/-0.9, 3/0.8, 4/2.5, 5/4.2}
+    {\node[alublk, minimum width=14mm, anchor=north] (rop\i) at (\x,-4.9) {ROP};
+     \node[memblk, minimum width=14mm, anchor=north] (l2\i) at (\x,-5.7) {L2 slice};
+     \node[memblk, minimum width=14mm, anchor=north] (dr\i) at (\x,-6.5) {DRAM};
+     \draw[dataflow] (\x,-4.45) -- (rop\i.north);
+     \draw[dataflow] (rop\i.south) -- (l2\i.north);
+     \draw[dataflow] (l2\i.south) -- (dr\i.north);}
+
+  \node[note, anchor=west, align=left] at (5.9,-5.7)
+       {memory\\ partitions};
+\end{tikzpicture}
+\caption[With the work distributor above the array and the raster operation units pushed down into\,\ldots]{With the work distributor above the array and the raster operation
+units pushed down into the memory partitions, no stage of the pipeline owns
+dedicated shading silicon any more; stage balance has become a run-time
+scheduling decision and framebuffer traffic has become a property of the memory
+system, following the organisation described in \citet{lindholm2008tesla} and
+\bca{B.2.2} of \bcabook{} \citep{sarangi2022bca}.}
+\label{fig:ch2-tesla-chip}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \node[alublk, minimum width=20mm] (v) at (-3.6,1.5) {Vertex batches};
+  \node[ctrlblk, minimum width=20mm] (g) at (0,1.5) {Geometry batches};
+  \node[memblk, minimum width=20mm] (p) at (3.6,1.5) {Pixel batches};
+
+  \node[ctrlblk, minimum width=88mm, minimum height=8mm] (wd) at (0,0.3)
+       {Work distributor: assign next batch to any free multiprocessor};
+  \foreach \n in {v,g,p} \draw[flow] (\n) -- (\n |- wd.north);
+
+  \foreach \i/\x/\st/\t in {
+      0/-3.85/alublk/vertex, 1/-2.75/memblk/pixel, 2/-1.65/memblk/pixel,
+      3/-0.55/ctrlblk/geom., 4/0.55/memblk/pixel, 5/1.65/memblk/pixel,
+      6/2.75/alublk/vertex, 7/3.85/memblk/pixel}
+    {\node[\st, minimum width=9.5mm, minimum height=10mm] (u\i) at (\x,-1.3)
+       {SM\\ \tiny \t};
+     \draw[ctrlflow] (wd.south -| u\i.north) -- (u\i.north);}
+
+  \node[note, anchor=north, align=center] at (0,-2.1)
+       {the vertex-to-pixel ratio is now $2{:}5$ \emph{at this instant} and is
+        recomputed as the frame proceeds};
+\end{tikzpicture}
+\caption[Because any multiprocessor can run any shader type, the split\,\ldots]{Because any multiprocessor can run any shader type, the split that
+\cref{fig:ch2-utilisation} showed to be wrong at design time is made and remade
+at run time instead, which is the entire load-balancing benefit of unification.}
+\label{fig:ch2-work-distributor}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption[Mapping the blocks of \cref{fig:ch2-tesla-chip} to the pipeline stages\,\ldots]{Mapping the blocks of \cref{fig:ch2-tesla-chip} to the pipeline stages
+of \cref{fig:ch2-logical-pipeline} shows that unification replaced two
+programmable arrays with one, while leaving the fixed-function blocks in place
+wherever their function was genuinely narrow.}
+\label{tab:ch2-tesla-blocks}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Block} & \textbf{Kind} & \textbf{Role after unification} \\
+\midrule
+Host interface        & Fixed & Accepts command buffers and DMA descriptors from the driver. \\
+Work distributor      & Fixed & Converts vertex, geometry and pixel work into batches and places each batch on a multiprocessor with free capacity. \\
+Multiprocessor array  & Programmable & Executes all shader types and, after \cref{ch:cuda}, compute kernels; internals deferred to \cref{ch:sm}. \\
+Texture units         & Fixed & Address computation, filtering and format conversion attached to the array. \\
+Interconnection network & Fixed & Routes multiprocessor requests to the memory partition owning the address. \\
+Raster operation units  & Fixed & Depth, stencil and blend performed at the memory partition. \\
+L2 slices and DRAM      & Fixed & One cache slice and one DRAM channel per partition; analysed in \cref{ch:memory}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ===========================================================================
+\section{The accident, and what it cost}
+\label{sec:ch2-accident}
+
+At this point the chip is a parallel computer that happens to be sold as a
+graphics card. It has hundreds of programmable floating-point processors, a
+hardware scheduler that keeps them fed, a shared address space, a cache
+hierarchy and a high-bandwidth memory system. The only thing standing between it
+and general computation is the requirement to phrase the computation as
+rendering. Removing that requirement is a software act, and it was taken:
+Tesla shipped with a compute interface in which threads, thread blocks and a
+grid replace fragments and draw calls \citep{nickolls2008scalable}, and the
+same processors are addressed directly rather than through the graphics API
+\citep{nickolls2010gpuera}. This is the fusion of high-performance and graphics
+computing described in \bca{B.1.3} of \bcabook{} \citep{sarangi2022bca}.
+\Cref{fig:ch2-two-front-ends} states the resulting structure: two front ends,
+one machine.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \node[ctrlblk, minimum width=34mm] (gfx) at (-2.4,1.2)
+       {Graphics front end:\\ draw calls, shader stages};
+  \node[okblk, minimum width=34mm] (cmp) at (2.4,1.2)
+       {Compute front end:\\ grids, blocks, threads};
+  \node[ctrlblk, minimum width=82mm, minimum height=7mm] (wd) at (0,0)
+       {Work distributor};
+  \draw[ctrlflow] (gfx) -- (gfx |- wd.north);
+  \draw[ctrlflow] (cmp) -- (cmp |- wd.north);
+
+  \foreach \i/\x in {0/-3.5, 1/-2.5, 2/-1.5, 3/-0.5, 4/0.5, 5/1.5, 6/2.5, 7/3.5}
+    {\node[alublk, minimum width=8.5mm, minimum height=9mm] (u\i) at (\x,-1.3) {SM};
+     \draw[ctrlflow] (wd.south -| u\i.north) -- (u\i.north);}
+
+  \node[note, anchor=north, align=center, text=simtred!70!black] at (0,-2.0)
+    {one instruction fetch drives many lanes in each SM:\\
+     the efficiency of this array and the constraint of \cref{ch:divergence}
+     are the same fact};
+\end{tikzpicture}
+\caption[Compute did not require new arithmetic hardware, only a second front end onto the array\,\ldots]{Compute did not require new arithmetic hardware, only a second front
+end onto the array that unification had already produced, which is why
+general-purpose GPU computing arrived as a by-product of a graphics
+load-balancing fix \citep{nickolls2008scalable, nickolls2010gpuera}.}
+\label{fig:ch2-two-front-ends}
+\end{figure}
+
+Naming the price is the purpose of the rest of this paper. A unified processor
+is efficient because it does not replicate the expensive parts. Instruction
+fetch, decode and scheduling are amortised across many lanes, and the register
+file and datapath are replicated instead. That amortisation is what makes the
+area and energy per floating-point operation small enough for the array to be
+large. It is also, in the same breath, the withdrawal of a guarantee: the lanes
+sharing an instruction fetch cannot be executing different instructions, so
+when the threads mapped onto them disagree about a branch, some of them must
+wait. The graphics workload made that bargain look free, because fragments
+within a triangle overwhelmingly agree. A general-purpose workload is under no
+such obligation. \Cref{ch:simt-vs-simd} states the bargain formally and
+locates it against Flynn's taxonomy; \cref{ch:divergence} measures what
+disagreement costs; \cref{ch:sgemm} pays for the whole argument with a kernel
+study.
+
+\subsection{A caveat: this history is written by the winners}
+
+The narrative above is tidy because it is told from the endpoint. Two
+corrections are owed.
+
+First, the story is one vendor's line of chips, chosen because it is the one
+whose architecture papers are public and whose programming model the rest of
+this paper uses. Unification was an industry-wide movement with several
+independent implementations, and treating one lineage as the lineage overstates
+its inevitability \citep{dally2021gpuevolution}.
+
+Second, and more importantly for an architecture argument, fixed-function
+hardware did not disappear. It was displaced from the places where
+programmability paid and retained everywhere else, and it has since grown back.
+\Cref{tab:ch2-survivors} lists the survivors. The pattern that explains the
+table is a cost argument, not a philosophical one: a function is worth
+hardwiring when its specification is narrow and stable, when it is invoked often
+enough to amortise the area, and when a programmable implementation would be
+much less efficient. Texture filtering satisfies all three, which is why it has
+never been moved into the shader array. Depth testing and blending satisfy all
+three. Video encoding and decoding satisfy all three. The later addition of
+ray-triangle intersection units and matrix-multiply units
+\citep{nvidia_turing_whitepaper, dally2021gpuevolution} is the same argument
+applied to new functions, and \cref{ch:tensor-cores} treats the matrix case at
+length.
+
+The honest summary is therefore not that fixed-function hardware lost. It is
+that the boundary between fixed and programmable is redrawn whenever the
+economics move, that unification moved the boundary once and decisively for
+shading, and that the array it left behind was general enough to be pointed at
+problems its designers had not enumerated.
+
+\begin{table}[tbp]
+\centering
+\caption[Unification did not abolish fixed-function hardware; it relocated the boundary, and the\,\ldots]{Unification did not abolish fixed-function hardware; it relocated the
+boundary, and the blocks that survived are precisely those whose specification
+is narrow, stable and invoked often enough to repay dedicated area, so the
+modern GPU is a programmable array with a fixed-function periphery rather than a
+purely programmable machine.}
+\label{tab:ch2-survivors}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\textbf{Block} & \textbf{Status} & \textbf{Why it was not absorbed into the array} \\
+\midrule
+Texture addressing and filtering & Survived &
+Bilinear and anisotropic filtering with format conversion is a fixed, heavily
+used function; emulating it in the shader array would cost many instructions
+per sample. \\
+\addlinespace
+Rasteriser & Survived &
+Edge-function evaluation and coverage generation are the source of the fan-out
+in \cref{eq:ch2-fanout}; the function never varies. \\
+\addlinespace
+Raster operation units & Survived &
+Depth, stencil and blend are read--modify--write operations best performed at
+the memory partition, as in \cref{fig:ch2-tesla-chip}. \\
+\addlinespace
+Display and scan-out & Survived & Real-time and fixed by the display standard. \\
+\addlinespace
+Video encode and decode & Added later &
+Codec specifications are fixed and the workload is continuous, so dedicated
+blocks dominate a shader implementation on energy. \\
+\addlinespace
+Ray-triangle intersection & Added later &
+Traversal and intersection are narrow, hot inner loops with irregular control
+flow that suits the array poorly \citep{nvidia_turing_whitepaper}. \\
+\addlinespace
+Matrix-multiply units & Added later &
+A fixed small matrix product amortises operand fetch over many multiplies; see
+\cref{ch:tensor-cores}. \\
+\addlinespace
+Vertex and fragment shader arrays & Absorbed &
+Their instruction sets converged \citep{blythe2006d3d10}, so two
+implementations became redundant \citep{lindholm2008tesla}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{keypoint}{What \cref{ch:graphics-pipeline} establishes}
+The rendering pipeline fans out by roughly two orders of magnitude between
+vertices and fragments, and the ratio between those stages varies with content.
+A machine that partitions silicon between the stages therefore achieves between
+$50\%$ and $75\%$ of the throughput of an unpartitioned machine of the same size
+over the range examined in \cref{tab:ch2-split-arithmetic}, matching it at one
+triangle size only. Unification removed the partition, and the array that
+resulted was exposed to general computation with no new arithmetic hardware. Its
+efficiency rests on sharing one instruction fetch across many lanes, which is
+the constraint the remainder of this paper measures.
+\end{keypoint}
+
+\FloatBarrier

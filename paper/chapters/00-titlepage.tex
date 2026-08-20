@@ -1,0 +1,72 @@
+% ---------------------------------------------------------------------------
+% Title page
+% ---------------------------------------------------------------------------
+\begin{titlepage}
+\thispagestyle{empty}
+\centering
+
+\vspace*{0.6cm}
+
+{\sffamily\large ELL305 --- Computer Architecture}\\[2pt]
+{\sffamily\small Department of Electrical Engineering}\\[2pt]
+{\sffamily\small Indian Institute of Technology Delhi}
+
+\vspace{1.4cm}
+
+{\color{simtgray!40}\rule{\linewidth}{0.8pt}}
+\vspace{0.7cm}
+
+{\sffamily\Huge\bfseries\color{simtblue!80!black} The SIMT Bargain\par}
+\vspace{0.45cm}
+{\sffamily\LARGE How the GPU Became a\\[4pt] General-Purpose Multiprocessor\par}
+
+\vspace{0.7cm}
+{\color{simtgray!40}\rule{\linewidth}{0.8pt}}
+
+\vspace{0.9cm}
+
+\begin{minipage}{0.86\linewidth}
+\centering\itshape\small
+A graphics processor buys throughput by taking something away: the guarantee
+that each execution lane may follow its own control flow. This paper states
+that bargain precisely, traces it from the fixed-function graphics pipeline to
+the tensor core, and pays for the argument with measurement --- a single
+matrix-multiply kernel carried through ten successive optimisations on real
+hardware, with the Roofline position of every version reported.
+\end{minipage}
+
+\vspace{1.5cm}
+
+{\sffamily\large\bfseries Term Paper}
+
+\vspace{0.9cm}
+
+\begin{tabular}{@{}ll@{}}
+\toprule
+\multicolumn{2}{@{}l}{\sffamily\bfseries\small Authors}\\
+\midrule
+Prashant Tiwari   & 2024MT60685 \\
+Aditya Jain       & 2024MT60639 \\
+Vinayak Gupta     & 2024MT10012 \\
+Yash Raj          & 2024MT10400 \\
+N Joy Shankar     & 2024MT10641 \\
+Madhav Bansal     & 2024MT10756 \\
+\bottomrule
+\end{tabular}
+
+\vfill
+
+\begin{minipage}{0.9\linewidth}
+\centering\footnotesize\color{simtgray!20!black}
+Prescribed text: S.~R.~Sarangi, \bcabook{}, v3.07.\\
+Primary coverage: \bcaapp{B} (Graphics Processors) in full and
+\bca{12.5} (SIMD Multiprocessors);
+see \cref{app:textbook-map} for the complete section-by-section mapping.
+\end{minipage}
+
+\vspace{0.8cm}
+
+{\sffamily\small Version 1.0}
+
+\vspace{0.4cm}
+\end{titlepage}

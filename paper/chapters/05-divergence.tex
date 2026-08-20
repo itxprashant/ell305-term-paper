@@ -1,0 +1,1300 @@
+% ---------------------------------------------------------------------------
+% Chapter 5 -- Control divergence           budget: 16 pages
+% ---------------------------------------------------------------------------
+\chapter{Control Divergence: The Cost of the Bargain}
+\label{ch:divergence}
+
+\textbookmap{Primary: \bca{12.5}, \bca{12.5.4}, and \bcaapp{B}, specifically
+\bca{B.3} on the SIMT execution model and \bca{B.4} on the memory model.
+Secondary: \bca{12.4.3} for the memory-consistency and synchronisation
+material drawn on in \cref{sec:ch5-deadlock} and \cref{sec:ch5-volta}.}
+
+\cref{ch:simt-vs-simd} stated the bargain and \cref{ch:sm} showed the
+hardware that strikes it: one instruction fetch, one decode, one scheduler
+slot, amortised over thirty-two lanes of datapath. Every chapter so far has
+been on the credit side of that ledger. This chapter is the debit side.
+
+The claim we defend here is narrow and worth stating before any mechanism. The
+serialisation of divergent control flow is not a defect in a particular
+implementation, not a compiler weakness, and not something a better branch
+predictor could remove. It is the exact price named in the contract. If a
+group of lanes shares one program counter, then a lane that wants a different
+next instruction must be switched off until the group arrives at the
+instruction it wants; and a lane that is switched off is a lane whose issue
+slot has been paid for and not used. Fifteen years of microarchitecture have
+reduced that price substantially, and one architectural generation removed a
+correctness hazard it had implied since 2006, but the price has never been
+abolished and cannot be while the fetch is shared.
+
+\begin{keypoint}{The organising claim of this chapter}
+Divergence costs issue slots, not correctness --- until it costs correctness.
+Sections \ref{sec:ch5-fetch}--\ref{sec:ch5-memory} quantify the throughput
+loss from first principles. \cref{sec:ch5-deadlock} shows the one place where
+the pre-Volta model was not merely slow but wrong, and
+\cref{sec:ch5-volta} shows what Volta changed --- forward progress, not
+efficiency. \cref{sec:ch5-writing} is the programmer's response, and
+\cref{sec:ch5-ledger} totals the account.
+\end{keypoint}
+
+\section{One fetch, many lanes: why divergence must serialise}
+\label{sec:ch5-fetch}
+
+Fix the warp width at $W = 32$ threads, the value used by every NVIDIA
+architecture from Tesla onwards \citep{lindholm2008tesla,nvidia_cuda_guide}.
+The scheduler in \cref{ch:sm} selects one resident warp per cycle and issues
+one instruction from it. That instruction is fetched once, decoded once, and
+broadcast to all thirty-two lanes.
+
+The consequence follows immediately. A single decoded instruction carries a
+single opcode and a single set of operand addresses, so at any instant the
+warp is at exactly one program counter. There is no mechanism by which lane
+$3$ could be executing the instruction at $\mathtt{0x40}$ while lane $4$
+executes the instruction at $\mathtt{0x80}$, because there is only one fetch
+and one decode to serve both. The hardware therefore does the only thing
+available to it: it executes one program counter at a time, and marks the
+lanes that do not belong at that program counter as inactive.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.88, transform shape]
+  % ---- front end -------------------------------------------------------
+  \node[ctrlblk, minimum width=34mm, minimum height=8mm] (sched) at (2.2,3.4)
+    {Warp scheduler};
+  \node[ctrlblk, minimum width=22mm, minimum height=8mm] (pc) at (6.6,3.4)
+    {one PC};
+  \node[ctrlblk, minimum width=34mm, minimum height=8mm] (dec) at (2.2,2.2)
+    {Fetch $\rightarrow$ decode};
+  \node[ctrlblk, minimum width=22mm, minimum height=8mm] (mask) at (6.6,2.2)
+    {active mask $m$};
+
+  \draw[ctrlflow] (sched) -- (dec);
+  \draw[ctrlflow] (pc) -- (mask);
+  \draw[ctrlflow] (sched) -- (pc);
+
+  % ---- the 32 mask bits ------------------------------------------------
+  \node[lbl, anchor=east] at (-0.25,1.15) {$m$};
+  \foreach \i in {0,...,11}
+    \node[activecell, minimum size=3.6mm] at ({0.4*\i},1.15) {1};
+  \foreach \i in {12,...,31}
+    \node[inactivecell, minimum size=3.6mm] at ({0.4*\i},1.15) {0};
+
+  % ---- the 32 lanes ----------------------------------------------------
+  \node[lbl, anchor=east] at (-0.25,0.15) {lanes};
+  \foreach \i in {0,...,11}
+    \node[alublk, minimum size=3.6mm, minimum width=3.6mm,
+          minimum height=7mm, inner sep=0pt] at ({0.4*\i},0.15) {};
+  \foreach \i in {12,...,31}
+    \node[idleblk, minimum size=3.6mm, minimum width=3.6mm,
+          minimum height=7mm, inner sep=0pt] at ({0.4*\i},0.15) {};
+
+  \foreach \i in {0,4,8,12,16,20,24,28,31}
+    \node[note] at ({0.4*\i},-0.55) {\i};
+
+  \draw[dataflow] (dec.south) -- (2.2,1.55)
+    node[note, anchor=north west, xshift=1pt]{one decoded instruction};
+  \draw[ctrlflow] (mask.south) -- (6.6,1.55)
+    node[note, anchor=north west, xshift=1pt]{gates every lane};
+
+  % the mask gates the lanes it sits above
+  \foreach \i in {0,...,31}
+    \draw[ctrlflow, opacity=0.4, -] ({0.4*\i},0.93) -- ({0.4*\i},0.53);
+
+  \node[memblk, minimum width=124mm, minimum height=6mm] at (6.2,-1.5)
+    {register-file partition: 32 private slices, one per lane};
+  \foreach \i in {0,...,31}
+    \draw[dataflow, opacity=0.35] ({0.4*\i},-0.25) -- ({0.4*\i},-1.2);
+
+  \node[note, anchor=west, align=left] at (13.0,1.15)
+    {$|m| = 12$};
+  \node[note, anchor=west, align=left] at (13.0,0.15)
+    {20 lanes\\ retire\\ no work};
+\end{tikzpicture}
+\caption[One instruction fetch drives thirty-two lanes through a single program counter, so the only\,\ldots]{One instruction fetch drives thirty-two lanes through a single
+program counter, so the only degree of freedom the hardware has when lanes
+disagree is the active mask $m$: the twenty lanes whose bit is clear still
+occupy their register-file slice and still consume their share of the issue
+slot, but produce nothing. Divergence is therefore paid for in issue
+bandwidth, not in silicon area.}
+\label{fig:ch5-one-fetch}
+\end{figure}
+
+\subsection{The active mask and SIMD efficiency}
+
+Following the notation of the front matter, let the active mask be a $W$-bit
+vector $m \in \{0,1\}^W$, with $m_i = 1$ when lane $i$ is enabled, and write
+$|m| = \sum_{i=1}^{W} m_i$ for its population count. Every issued
+instruction carries exactly one such mask; the mask is architecturally
+visible through \code{\_\_activemask()} and \code{\_\_ballot\_sync()}
+\citep{nvidia_cuda_guide}, and \code{@p} predication guards in PTX are the
+compiler's way of writing one \citep{nvidia_ptx}.
+
+Let a region of a kernel issue $S$ warp instructions, with masks
+$m_1,\dots,m_S$. Define the \emph{SIMD efficiency} of that region as the mean
+fraction of enabled lanes per issued instruction,
+%
+\begin{equation}
+  \mathcal{E} \;=\; \frac{1}{S}\sum_{j=1}^{S}\frac{|m_j|}{W}
+             \;=\; \frac{\sum_{j=1}^{S}|m_j|}{W\,S}.
+  \label{eq:ch5-efficiency}
+\end{equation}
+%
+The numerator counts useful thread-instructions retired; the denominator
+counts lane-slots paid for. $\mathcal{E} = 1$ means the machine delivered its
+nominal throughput, and $\mathcal{E} = 1/32$ means it delivered scalar
+throughput at the cost of a thirty-two-wide datapath. Note that
+\cref{eq:ch5-efficiency} is a statement about issue slots only. It says
+nothing about latency hiding, which \cref{ch:sm} handled with a different
+mechanism, and nothing about bandwidth, which \cref{ch:memory} handles with
+another.
+
+\subsection{The efficiency of a two-way branch}
+
+Consider a single \code{if}--\code{else} in which the then-side body is
+$n_T$ instructions long, the else-side body is $n_N$ long, and $k$ of the $W$
+lanes evaluate the condition true. If $0 < k < W$ the warp must issue both
+bodies, so $S = n_T + n_N$, while the lane-slots actually used are
+$k\,n_T + (W-k)\,n_N$. Writing $\phi = k/W$ for the fraction of lanes on the
+taken side and $\rho = n_T/(n_T+n_N)$ for the fraction of the code on that
+side,
+%
+\begin{equation}
+  \mathcal{E}(\phi,\rho) \;=\;
+  \frac{k\,n_T + (W-k)\,n_N}{W\,(n_T+n_N)}
+  \;=\; \phi\rho + (1-\phi)(1-\rho),
+  \qquad 0 < \phi < 1.
+  \label{eq:ch5-twoway}
+\end{equation}
+%
+If instead $k = 0$ or $k = W$ the branch is \emph{warp-uniform}: the mask is
+never reduced, the hardware skips the untaken body entirely, and
+$\mathcal{E} = 1$.
+
+Three consequences of \cref{eq:ch5-twoway} deserve emphasis, because each is
+routinely misremembered.
+
+First, the total work is the \emph{union} of the paths, not their average. A
+warp that diverges executes $n_T + n_N$ instructions no matter how the lanes
+split, and the intuition that a nine-to-one split ought to cost roughly
+one-tenth of the divergence penalty is simply wrong.
+
+Second, for equal-length bodies $n_T = n_N$ we have $\rho = 1/2$ and
+\cref{eq:ch5-twoway} collapses to $\mathcal{E} = 1/2$ for \emph{every}
+interior value of $k$. One dissenting lane out of thirty-two costs exactly as
+much as a sixteen-sixteen split. This is the single most important practical
+fact in the chapter: the quantity that matters is not how unbalanced a branch
+is but whether it is uniform at all.
+
+Third, $\mathcal{E}$ is discontinuous at $\phi \in \{0,1\}$, jumping from
+$\max(\rho, 1-\rho)$ to $1$. Making a condition warp-uniform is therefore a
+qualitative change in the machine's behaviour, not a marginal improvement,
+which is why the techniques of \cref{sec:ch5-writing} are worth the trouble
+they cost.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={$\phi = k/W$, fraction of lanes taking the then-side},
+  ylabel={SIMD efficiency $\mathcal{E}$},
+  xmin=0, xmax=1, ymin=0, ymax=1.06,
+  ytick={0,0.25,0.5,0.75,1},
+  legend pos=south east,
+]
+  \addplot[simtgreen, thick, domain=0.03125:0.96875, samples=32]
+    {0.5*x + 0.5*(1-x)};
+  \addlegendentry{$\rho = 0.5$ (equal-length bodies)}
+  \addplot[simtorange, thick, domain=0.03125:0.96875, samples=32]
+    {0.25*x + 0.75*(1-x)};
+  \addlegendentry{$\rho = 0.25$}
+  \addplot[simtred, thick, domain=0.03125:0.96875, samples=32]
+    {0.1*x + 0.9*(1-x)};
+  \addlegendentry{$\rho = 0.1$}
+  \addplot[only marks, mark=*, simtblue, mark size=2.2pt]
+    coordinates {(0,1) (1,1)};
+  \addlegendentry{warp-uniform: $k \in \{0,W\}$}
+\end{axis}
+\end{tikzpicture}
+\caption[SIMD efficiency of a single two-way branch, evaluated from \cref{eq:ch5-twoway}]{SIMD efficiency of a single two-way branch, evaluated from
+\cref{eq:ch5-twoway}. For equal-length bodies the curve is flat at one half,
+so a single dissenting lane costs as much as an even split; and the function
+jumps to unity only at the two endpoints, which is why the goal of the
+programmer is to make a branch warp-uniform rather than merely lopsided.}
+\label{fig:ch5-branch-efficiency}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption[Efficiency of one two-way branch evaluated from \cref{eq:ch5-twoway} at $W = 32$]{Efficiency of one two-way branch evaluated from
+\cref{eq:ch5-twoway} at $W = 32$. The rows for $k = 1$ and $k = 16$ at
+$\rho = 0.5$ are identical, and both are half the efficiency of the
+warp-uniform rows, which is the arithmetic behind the advice in
+\cref{sec:ch5-writing}.}
+\label{tab:ch5-branch-cases}
+\small
+\begin{tabular}{@{}rrrrl@{}}
+\toprule
+$k$ & $\phi$ & $\rho$ & $\mathcal{E}$ & Interpretation \\
+\midrule
+$0$  & $0.000$ & $0.5$ & $1.000$ & warp-uniform; then-side never fetched \\
+$1$  & $0.031$ & $0.5$ & $0.500$ & one dissenting lane, full penalty \\
+$16$ & $0.500$ & $0.5$ & $0.500$ & even split, same penalty \\
+$31$ & $0.969$ & $0.5$ & $0.500$ & one dissenting lane, full penalty \\
+$32$ & $1.000$ & $0.5$ & $1.000$ & warp-uniform; else-side never fetched \\
+\midrule
+$1$  & $0.031$ & $0.9$ & $0.125$ & lone lane drags the warp through a long body \\
+$12$ & $0.375$ & $0.6$ & $0.475$ & the trace of \cref{fig:ch5-ifelse-timeline} \\
+$16$ & $0.500$ & $0.9$ & $0.500$ & asymmetry cancels at an even split \\
+$31$ & $0.969$ & $0.9$ & $0.875$ & majority on the long body, minor loss \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  \foreach \r/\ins/\lo/\hi in {%
+      0/{\code{ISETP p}}/0/31,
+      1/{\code{@p FMA a1}}/0/11,
+      2/{\code{@p FMA a2}}/0/11,
+      3/{\code{@p ST a3}}/0/11,
+      6/{\code{ADD c1}}/0/31}
+  {
+    \node[lbl, anchor=east] at (-0.2,{-0.58*\r}) {\ins};
+    \foreach \i in {\lo,...,\hi}
+      \node[activecell, minimum size=3.4mm] at ({0.35*\i},{-0.58*\r}) {};
+  }
+  \foreach \r/\ins in {4/{\code{@!p FMA b1}}, 5/{\code{@!p ST b2}}}
+  {
+    \node[lbl, anchor=east] at (-0.2,{-0.58*\r}) {\ins};
+    \foreach \i in {12,...,31}
+      \node[activecell, minimum size=3.4mm] at ({0.35*\i},{-0.58*\r}) {};
+  }
+  % the greyed-out lanes
+  \foreach \r in {1,2,3}
+    \foreach \i in {12,...,31}
+      \node[inactivecell, minimum size=3.4mm] at ({0.35*\i},{-0.58*\r}) {};
+  \foreach \r in {4,5}
+    \foreach \i in {0,...,11}
+      \node[inactivecell, minimum size=3.4mm] at ({0.35*\i},{-0.58*\r}) {};
+
+  \foreach \i in {0,4,8,12,16,20,24,28,31}
+    \node[note] at ({0.35*\i},0.5) {\i};
+  \node[note, anchor=east] at (-0.2,0.5) {lane};
+
+  % right-hand annotations
+  \foreach \r/\txt in {0/{$32/32$}, 1/{$12/32$}, 2/{$12/32$}, 3/{$12/32$},
+                       4/{$20/32$}, 5/{$20/32$}, 6/{$32/32$}}
+    \node[note, anchor=west] at (11.15,{-0.58*\r}) {\txt};
+
+  \draw[brace] (12.25,-0.38) -- (12.25,-3.12);
+  \node[note, anchor=south, rotate=270] at (12.45,-1.75)
+    {divergent region, $\mathcal{E} = 0.475$};
+
+  % phase boundary between the then-side and the else-side
+  \draw[ctrlflow, -] (-0.45,-2.03) -- (11.9,-2.03);
+
+  \draw[timeaxis] (-2.4,-3.85) -- (10.9,-3.85);
+  \node[note, anchor=west] at (11.0,-3.85) {issue order};
+\end{tikzpicture}
+\caption[A worked trace of a divergent \code{if}--\code{else} with a three-instruction then-side\,\ldots]{A worked trace of a divergent \code{if}--\code{else} with a
+three-instruction then-side taken by twelve lanes and a two-instruction
+else-side taken by twenty; the dashed rule marks where the first phase ends
+and the second begins. The two phases are serialised, so the warp spends five
+issue slots where a converged warp would spend three: the greyed cells are the
+$3 \times 20 + 2 \times 12 = 84$ lane-slots paid for and wasted out of the
+$5 \times 32 = 160$ available in the divergent region.}
+\label{fig:ch5-ifelse-timeline}
+\end{figure}
+
+\cref{fig:ch5-ifelse-timeline} makes \cref{eq:ch5-twoway} concrete. Over the
+divergent region the warp retires $3 \times 12 + 2 \times 20 = 36 + 40 = 76$
+thread-instructions in $5 \times 32 = 160$ lane-slots, giving
+$\mathcal{E} = 76/160 = 0.475$, exactly the value
+\cref{eq:ch5-twoway} predicts for $\phi = 12/32 = 0.375$ and
+$\rho = 3/5 = 0.6$. Counting the two converged instructions that bracket the
+region, the whole trace achieves $(32 + 76 + 32)/(7 \times 32) = 140/224
+= 0.625$.
+
+\section{The reconvergence stack}
+\label{sec:ch5-stack}
+
+Serialising the two sides of a branch is easy to describe and slightly less
+easy to implement, because the hardware must remember where the deferred
+lanes were and where both groups are to meet again. The mechanism used by
+every NVIDIA architecture from Tesla through Pascal --- and the mechanism
+modelled in the simulators the academic literature was built on
+\citep{fung2007dwf,bakhoda2009gpgpusim} --- is a small per-warp stack, usually
+called the reconvergence stack or SIMT stack. Its depth and exact encoding
+were never published by the vendor; the description below follows the
+formulation of \citet{fung2007dwf}, which is the reference treatment and the
+one the prescribed text's \bca{B.3} summarises
+\citep{sarangi2022bca}.
+
+Each stack entry has three fields, drawn in \cref{fig:ch5-stack-entry}: a
+\emph{reconvergence PC}, the address at which this group of lanes is to be
+merged back into its parent group; a \emph{next PC}, the address at which
+this group will resume; and an \emph{active mask}, the set of lanes belonging
+to the group. The top entry is the one the scheduler executes.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  \node[hdr] at (0.95,0.62) {Reconv.\ PC};
+  \node[hdr] at (2.85,0.62) {Next PC};
+  \node[hdr] at (5.15,0.62) {Active mask};
+  \node[hdr] at (7.8,0.62) {meaning};
+  \foreach \i/\rpc/\npc/\msk/\txt in {%
+      0/{$7$}/{$4$}/{$m_3=$ lanes 0--7}/{top of stack: executing},
+      1/{$7$}/{$6$}/{$m_4=$ lanes 8--15}/{deferred sibling},
+      2/{$10$}/{$7$}/{$m_1=$ lanes 0--15}/{their join point},
+      3/{$10$}/{$9$}/{$m_2=$ lanes 16--31}/{deferred outer sibling},
+      4/{---}/{$10$}/{$m_\top=$ all 32}/{the converged warp}}
+  {
+    \node[ctrlblk, minimum width=17mm, anchor=center]
+      at (0.95,{-0.72*\i}) {\rpc};
+    \node[ctrlblk, minimum width=17mm, anchor=center]
+      at (2.85,{-0.72*\i}) {\npc};
+    \node[memblk, minimum width=32mm, anchor=center]
+      at (5.15,{-0.72*\i}) {\msk};
+    \node[note, anchor=west] at (6.85,{-0.72*\i}) {\txt};
+  }
+  \draw[ctrlflow] (-1.55,0) -- (0.1,0);
+  \node[note, anchor=east, align=right] at (-1.65,0) {scheduler\\ reads here};
+  \draw[brace] (-0.35,-3.16) -- (-0.35,0.28);
+  \node[note, anchor=south east] at (-0.45,0.16) {push};
+  \node[note, anchor=north east] at (-0.45,-3.04) {pop};
+\end{tikzpicture}
+\caption[The reconvergence stack of one warp, shown at the deepest point of the nested branch traced\,\ldots]{The reconvergence stack of one warp, shown at the deepest point of
+the nested branch traced in \cref{tab:ch5-stack-trace}: three fields per
+entry, a stack discipline, and one bit of state per lane per entry. Because
+the entry at the top is the only one the scheduler can see, a group of lanes
+lower in the stack makes no progress at all until every group above it
+retires --- the property that \cref{sec:ch5-deadlock} turns into a deadlock.}
+\label{fig:ch5-stack-entry}
+\end{figure}
+
+The protocol has three rules. On a divergent branch whose immediate
+post-dominator is $R$, the hardware rewrites the top entry's next PC to $R$,
+then pushes one entry per outgoing path, each with reconvergence PC $R$ and
+the mask of the lanes taking that path. Whenever the next PC of the top entry
+becomes equal to its own reconvergence PC, that group has arrived at the join
+point and the entry is popped, which automatically restores the wider mask
+underneath. A branch that is warp-uniform pushes nothing at all: the mask is
+undisturbed and the untaken side is never fetched, which is the mechanical
+reason for the discontinuity in \cref{fig:ch5-branch-efficiency}.
+
+\subsection{A worked trace of a nested branch}
+
+\cref{lst:ch5-nested} gives a nested \code{if}--\code{else} with the
+addresses we shall use, and \cref{tab:ch5-stack-trace} traces the stack and
+the active mask through every issue slot. The masks are named
+$m_\top$ (all thirty-two lanes, \texttt{FFFFFFFF}), $m_1$ (lanes 0--15,
+\texttt{0000FFFF}), $m_2$ (lanes 16--31, \texttt{FFFF0000}), $m_3$ (lanes
+0--7, \texttt{000000FF}) and $m_4$ (lanes 8--15, \texttt{0000FF00}).
+
+\begin{lstlisting}[caption={The nested branch traced in
+\cref{tab:ch5-stack-trace}, written as pseudo-assembly with explicit
+addresses so that the reconvergence PCs in the trace can be read off
+directly. The immediate post-dominator of the branch at address 1 is
+address 10, and of the branch at address 3 is address 7.},
+label={lst:ch5-nested}, language={}]
+ 0:        A                 // all 32 lanes
+ 1:        @!c1 bra L_F      // divergent; immediate post-dominator = 10
+ 2:        B                 // c1-true lanes only
+ 3:        @!c2 bra L_D      // divergent; immediate post-dominator = 7
+ 4:        C                 // c1 and c2 true
+ 5:        bra  L_E
+ 6: L_D:   D                 // c1 true, c2 false
+ 7: L_E:   E                 // c1 true, reconverged
+ 8:        bra  L_G
+ 9: L_F:   F                 // c1 false
+10: L_G:   G                 // all 32 lanes, reconverged
+\end{lstlisting}
+
+\begin{table}[htbp]
+\centering
+\caption[The reconvergence stack and the active mask at every issue slot of \cref{lst:ch5-nested}]{The reconvergence stack and the active mask at every issue slot of
+\cref{lst:ch5-nested}. Reading the $|m|$ column downwards gives the mask
+history of the whole trace: the warp pays for $11 \times 32 = 352$ lane-slots
+and uses $200$ of them, an efficiency of $0.568$, and the stack reaches depth
+five even though the source contains only two nested branches.}
+\label{tab:ch5-stack-trace}
+\scriptsize
+\begin{tabular}{@{}rll l r >{\ttfamily\tiny\raggedright\arraybackslash}p{62mm}@{}}
+\toprule
+\normalfont Step & \normalfont PC & \normalfont Issued &
+\normalfont Mask & \normalfont $|m|$ &
+\normalfont\rmfamily\scriptsize Stack after the step (top entry first) \\
+\midrule
+ 1 & 0  & \code{A}              & $m_\top$ & 32 & (--,\,1,\,$m_\top$) \\
+ 2 & 1  & \code{@!c1 bra L\_F}  & $m_\top$ & 32 & (10,\,2,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 3 & 2  & \code{B}              & $m_1$    & 16 & (10,\,3,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 4 & 3  & \code{@!c2 bra L\_D}  & $m_1$    & 16 & (7,\,4,\,$m_3$); (7,\,6,\,$m_4$); (10,\,7,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 5 & 4  & \code{C}              & $m_3$    &  8 & (7,\,5,\,$m_3$); (7,\,6,\,$m_4$); (10,\,7,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 6 & 5  & \code{bra L\_E}       & $m_3$    &  8 & \emph{pop}: (7,\,6,\,$m_4$); (10,\,7,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 7 & 6  & \code{D}              & $m_4$    &  8 & \emph{pop}: (10,\,7,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 8 & 7  & \code{E}              & $m_1$    & 16 & (10,\,8,\,$m_1$); (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+ 9 & 8  & \code{bra L\_G}       & $m_1$    & 16 & \emph{pop}: (10,\,9,\,$m_2$); (--,\,10,\,$m_\top$) \\
+10 & 9  & \code{F}              & $m_2$    & 16 & \emph{pop}: (--,\,10,\,$m_\top$) \\
+11 & 10 & \code{G}              & $m_\top$ & 32 & (--,\,11,\,$m_\top$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two arithmetic checks make the trace trustworthy. Summing the $|m|$ column
+gives $32+32+16+16+8+8+8+16+16+16+32 = 200$ thread-instructions retired in
+eleven issue slots, so $\mathcal{E} = 200/352 = 0.568$ by
+\cref{eq:ch5-efficiency}. Independently, a scalar machine executing the same
+threads would retire five instructions for each of the sixteen lanes on the
+$c_1$-true side and three for each of the sixteen on the other, giving
+$16 \times 5 + 16 \times 3 = 128$ body instructions, which is precisely the
+sum of the $|m|$ column restricted to the seven non-branch rows. The two
+counts agree, so the serialisation has neither lost nor duplicated work; it
+has only spread the same work over more issue slots.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  height=5.8cm,
+  axis y line*=left,
+  xlabel={issue slot (step number in \cref{tab:ch5-stack-trace})},
+  ylabel={active lanes $|m|$},
+  xmin=0.5, xmax=11.5, ymin=0, ymax=36,
+  xtick={1,2,3,4,5,6,7,8,9,10,11},
+  ytick={0,8,16,24,32},
+  legend style={at={(0.5,-0.24)}, anchor=north, legend columns=2},
+]
+  \addplot[simtblue, thick, mark=*, mark size=1.6pt]
+    coordinates {(1,32) (2,32) (3,16) (4,16) (5,8) (6,8) (7,8)
+                 (8,16) (9,16) (10,16) (11,32)};
+  \addlegendentry{active lanes $|m|$}
+  \addlegendimage{simtpurple, thick, dashed, mark=square*}
+  \addlegendentry{stack depth}
+\end{axis}
+\begin{axis}[
+  simtaxis,
+  height=5.8cm,
+  axis y line*=right,
+  axis x line=none,
+  ylabel={reconvergence-stack depth},
+  xmin=0.5, xmax=11.5, ymin=0, ymax=6.75,
+  ytick={0,1,2,3,4,5,6},
+  grid=none,
+]
+  \addplot[simtpurple, thick, dashed, mark=square*, mark size=1.4pt]
+    coordinates {(1,1) (2,3) (3,3) (4,5) (5,5) (6,4) (7,3)
+                 (8,3) (9,2) (10,1) (11,1)};
+\end{axis}
+\end{tikzpicture}
+\caption[The mask width and stack depth of \cref{tab:ch5-stack-trace} plotted against issue slot]{The mask width and stack depth of \cref{tab:ch5-stack-trace} plotted
+against issue slot. The two curves are mirror images by construction: every
+push narrows the mask and every pop widens it, so the area between the upper
+curve and the line $|m| = 32$ is precisely the wasted issue bandwidth. The
+narrowest mask coincides with the deepest stack, which is why nesting depth
+rather than branch count is the quantity to bound in a kernel.}
+\label{fig:ch5-mask-history}
+\end{figure}
+
+\subsection{Post-dominators are safe, not optimal}
+
+The reconvergence point in \cref{tab:ch5-stack-trace} is in each case the
+immediate post-dominator of the branch, the earliest instruction that every
+path from the branch must reach. That choice is always safe, and for
+structured control flow it is usually also the earliest point at which the
+groups could legally merge. It is not always the earliest such point.
+\citet{diamos2011threadfrontiers} show that for unstructured control flow ---
+short-circuited conditions, \code{goto}, early exits from nested loops, the
+patterns that real code generates once a compiler has finished with it ---
+the post-dominator can lie well past the first instruction the diverged groups
+share, so the hardware runs with a needlessly narrow mask for a stretch of
+code where it did not have to. Their thread-frontier scheme reconverges at
+those earlier points instead.
+
+\citet{fung2007dwf} attack a different part of the problem. If two warps in
+the same block are both diverged, and the group deferred in one warp is at the
+same program counter as the group active in the other, then their masks are
+disjoint and could be merged into a single fully populated warp. Dynamic warp
+formation does exactly that, regrouping threads across warp boundaries at run
+time. Neither idea reached a shipping NVIDIA part, and it is worth saying why:
+both require that lanes be re-associated with register-file slices at run
+time, and the register file in \cref{ch:sm} is banked on the assumption that
+lane $i$ always reads slice $i$. The cost of the crossbar that would relax
+that assumption is the reason the industry answer to divergence remained
+software discipline plus, eventually, per-thread program counters.
+
+\section{A cost model for real control flow}
+\label{sec:ch5-model}
+
+A single \code{if} is the tractable case. Two constructs in real kernels
+behave much worse, and both are worth deriving because both have a
+characteristic shape.
+
+\subsection{Multi-way dispatch}
+
+Let a \code{switch} have $n$ cases, each with a body of $b$ instructions, and
+let the warp's lanes fall into some subset of them. The hardware issues each
+occupied case body once, so with $n_{\mathrm{occ}}$ occupied cases it issues
+$S = b\,n_{\mathrm{occ}}$ instructions while retiring $b\,W$
+thread-instructions in total, one body's worth for each lane. Hence
+%
+\begin{equation}
+  \mathcal{E} \;=\; \frac{b\,W}{W \cdot b\,n_{\mathrm{occ}}}
+              \;=\; \frac{1}{n_{\mathrm{occ}}}.
+  \label{eq:ch5-switch}
+\end{equation}
+%
+The efficiency depends on the number of \emph{distinct} paths taken and not at
+all on how the lanes are distributed among them. If the work is balanced so
+that every case is occupied, $\mathcal{E} = 1/n$, and a thirty-two-way switch
+hit by a warp whose lanes all disagree yields $\mathcal{E} = 1/32 = 0.031$:
+the thirty-two-wide datapath has been reduced to scalar issue.
+
+Perfect balance is, however, the worst case rather than the typical one. If
+each lane picks a case independently and uniformly at random, the expected
+number of occupied cases is
+%
+\begin{equation}
+  \mathbb{E}[n_{\mathrm{occ}}] \;=\; n\left(1 - \left(1 - \tfrac{1}{n}\right)^{W}\right),
+  \label{eq:ch5-occupied}
+\end{equation}
+%
+since each case is empty with probability $(1-1/n)^W$. At $n = W = 32$ this
+gives $32\,(1 - (31/32)^{32}) = 32\,(1 - 0.362) = 20.4$ occupied cases, so
+$\mathcal{E} \approx 1/20.4 = 0.049$ --- better than the balanced $0.031$,
+because collisions leave some cases empty and an empty case is never fetched.
+Substituting \cref{eq:ch5-occupied} into \cref{eq:ch5-switch} interchanges an
+expectation with a reciprocal, so the value is an approximation rather than an
+identity; by Jensen's inequality the true $\mathbb{E}[1/n_{\mathrm{occ}}]$ is
+slightly larger. \cref{fig:ch5-switch-efficiency} plots both models.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={number of branch targets $n$},
+  ylabel={SIMD efficiency $\mathcal{E}$},
+  xmin=1, xmax=32, ymin=0, ymax=1.05,
+  xtick={1,4,8,12,16,20,24,28,32},
+  legend pos=north east,
+]
+  \addplot[simtred, thick, domain=1:32, samples=32] {1/x};
+  \addlegendentry{balanced: every case occupied, $\mathcal{E} = 1/n$}
+  \addplot[simtorange, thick, domain=1:32, samples=32]
+    {1/(x*(1-((1-1/x)^32)))};
+  \addlegendentry{lanes assigned uniformly at random, $W = 32$}
+  \addplot[simtgreen, dashed, domain=1:32, samples=2] {1};
+  \addlegendentry{warp-uniform dispatch}
+\end{axis}
+\end{tikzpicture}
+\caption[Efficiency of an $n$-way dispatch derived from \cref{eq:ch5-switch,eq:ch5-occupied}]{Efficiency of an $n$-way dispatch derived from
+\cref{eq:ch5-switch,eq:ch5-occupied}. Both models fall as $1/n$ until $n$
+approaches the warp width, and the random-assignment curve sits above the
+balanced one because collisions leave cases empty; the practical reading is
+that any dispatch on a per-lane tag is a throughput cliff, and that the
+remedy is to make the tag warp-uniform rather than to balance the cases.}
+\label{fig:ch5-switch-efficiency}
+\end{figure}
+
+\subsection{Data-dependent loops}
+
+The second construct is a loop whose trip count depends on the lane's data:
+the sparse-matrix row of unpredictable length, the ray traced until it leaves
+the scene, the Newton iteration run to convergence. Let lane $i$ require
+$t_i$ iterations. The warp cannot retire until the last lane finishes, so it
+issues $\max_i t_i$ iterations of the body, and every lane that has already
+finished sits in the mask as a zero. With $\bar{t} = \frac1W \sum_i t_i$,
+%
+\begin{equation}
+  \mathcal{E} \;=\; \frac{W\,\bar{t}}{W \max_i t_i}
+              \;=\; \frac{\bar{t}}{\max_i t_i}.
+  \label{eq:ch5-loop}
+\end{equation}
+%
+Efficiency is the ratio of the mean trip count to the maximum, so it is
+governed entirely by the tail of the distribution. This is a much harsher
+result than the branch model, because a branch can lose at most a factor of
+two per level of nesting whereas \cref{eq:ch5-loop} can lose a factor of
+thirty-two on a single loop.
+
+\cref{tab:ch5-loop-example} works through four trip-count distributions,
+stated as assumptions rather than measured. The instructive one is the last:
+twenty-eight lanes needing eight iterations, three needing twenty and one
+needing a hundred gives
+$\bar{t} = (28 \times 8 + 3 \times 20 + 1 \times 100)/32
+= (224 + 60 + 100)/32 = 384/32 = 12$, and hence
+$\mathcal{E} = 12/100 = 0.12$. A single outlier lane out of thirty-two has
+cost seven-eighths of the machine, and no amount of balancing the other
+thirty-one would help.
+
+\begin{table}[htbp]
+\centering
+\caption[Four assumed trip-count distributions over one warp, with efficiencies computed\,\ldots]{Four assumed trip-count distributions over one warp, with
+efficiencies computed from \cref{eq:ch5-loop}. The distributions are
+stipulated for the purpose of the derivation and are not measurements. The
+last row is the pathological case that matters in practice: efficiency
+tracks the maximum, so one long-running lane is as damaging as thirty-one
+of them.}
+\label{tab:ch5-loop-example}
+\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Distribution & Assumed trip counts $t_i$ & $\bar{t}$ & $\max_i t_i$ & $\mathcal{E}$ \\
+\midrule
+Uniform      & all 32 lanes at $12$                        & $12.0$ & $12$  & $1.000$ \\
+Mild spread  & four lanes at each of $8,9,\dots,15$        & $11.5$ & $15$  & $0.767$ \\
+Bimodal      & 16 lanes at $4$, 16 lanes at $32$           & $18.0$ & $32$  & $0.563$ \\
+Long tail    & 28 lanes at $8$, 3 at $20$, 1 at $100$      & $12.0$ & $100$ & $0.120$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  height=5.6cm,
+  xlabel={half-width $s$ of the trip-count spread (iterations)},
+  ylabel={SIMD efficiency $\mathcal{E}$},
+  xmin=0, xmax=31, ymin=0.45, ymax=1.03,
+  legend pos=north east,
+]
+  \addplot[simtgreen, thick, domain=0:31, samples=40] {32/(32+x)};
+  \addlegendentry{mean trip count $\bar t = 32$}
+  \addplot[simtorange, thick, domain=0:15, samples=32] {16/(16+x)};
+  \addlegendentry{mean trip count $\bar t = 16$}
+  \addplot[simtred, thick, domain=0:7, samples=24] {8/(8+x)};
+  \addlegendentry{mean trip count $\bar t = 8$}
+\end{axis}
+\end{tikzpicture}
+\caption[Efficiency of a data-dependent loop whose trip counts are spread symmetrically\,\ldots]{Efficiency of a data-dependent loop whose trip counts are spread
+symmetrically over $\bar t \pm s$, from \cref{eq:ch5-loop}, which reduces to
+$\mathcal{E} = \bar t/(\bar t + s)$. Absolute spread is what hurts, so a loop
+with a short mean trip count tolerates far less variation than a long one ---
+the reason that fusing several short irregular loops into one longer one often
+recovers efficiency.}
+\label{fig:ch5-loop-efficiency}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  height=5.4cm,
+  ylabel={SIMD efficiency $\mathcal{E}$},
+  symbolic x coords={Uniform, Mild spread, Bimodal, Long tail},
+  xtick=data,
+  ymin=0, ymax=1.08,
+  nodes near coords,
+  every node near coord/.append style={font=\sffamily\tiny},
+  bar width=16pt,
+]
+  \addplot[fill=simtgreen!45, draw=simtgreen!70!black]
+    coordinates {(Uniform,1.000) (Mild spread,0.767)
+                 (Bimodal,0.563) (Long tail,0.120)};
+\end{axis}
+\end{tikzpicture}
+\caption[The four assumed distributions of \cref{tab:ch5-loop-example} plotted as efficiencies]{The four assumed distributions of \cref{tab:ch5-loop-example} plotted
+as efficiencies. The bimodal case, in which half the warp works eight times
+longer than the other half, is less damaging than the long-tail case, in which
+one lane in thirty-two does --- confirming that \cref{eq:ch5-loop} is a
+statement about the maximum and not about the variance.}
+\label{fig:ch5-loop-cases}
+\end{figure}
+
+\section{Divergence is also a memory phenomenon}
+\label{sec:ch5-memory}
+
+The two costs treated separately in this paper usually arrive together. A
+branch that is data-dependent is almost always a branch on data that the lane
+fetched, and the address it fetched from is almost always a function of the
+same irregular index that made the branch divergent in the first place. The
+sparse-matrix kernel whose loop trip counts produce
+\cref{tab:ch5-loop-example} reads its column indices from a compressed array,
+so the lanes that disagree about how many iterations to run also disagree
+about which cache lines they need. \cref{ch:memory} analyses the second half
+of that statement: a warp-wide load whose thirty-two addresses fall in $k$
+distinct sectors costs $k$ transactions rather than one, so the loss of
+coalescing multiplies the bandwidth cost by the same irregularity that
+multiplied the issue cost here.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  \node[memblk, minimum width=30mm] (idx) at (0,0)
+    {irregular index \code{col[i]}};
+  \node[ctrlblk, minimum width=30mm] (pred) at (0,-1.5)
+    {predicate differs per lane};
+  \node[memblk, minimum width=30mm] (addr) at (0,-3.0)
+    {addresses differ per lane};
+  \node[badblk, minimum width=34mm] (div) at (5.6,-1.5)
+    {control divergence:\\ $\mathcal{E} < 1$, extra issue slots};
+  \node[badblk, minimum width=34mm] (unc) at (5.6,-3.0)
+    {memory divergence:\\ $n_{\mathrm{txn}} > 1$, extra sectors};
+  \node[okblk, minimum width=34mm] (fix) at (11.2,-2.25)
+    {one mechanism can hide\\ both: subdivide the warp\\ \citep{meng2010warpsubdivision}};
+  \draw[ctrlflow] (idx) -- (pred);
+  \draw[dataflow] (idx.west) -- ++(-0.6,0) |- (addr.west);
+  \draw[ctrlflow] (pred) -- (div);
+  \draw[dataflow] (addr) -- (unc);
+  \draw[flow] (div) -- (fix);
+  \draw[flow] (unc) -- (fix);
+\end{tikzpicture}
+\caption[Control divergence and memory divergence share a cause, so they are correlated in practice\,\ldots]{Control divergence and memory divergence share a cause, so they are
+correlated in practice rather than independent: the same irregular index that
+makes a predicate lane-varying makes the addresses lane-varying. This is the
+observation behind dynamic warp subdivision, which lets the lanes that hit in
+cache run ahead of those that miss and thereby treats both kinds of
+divergence with one structure.}
+\label{fig:ch5-memory-divergence}
+\end{figure}
+
+\citet{meng2010warpsubdivision} take the correlation seriously and propose to
+treat both with one mechanism. Their warp-splitting scheme allows a warp to
+divide into independently schedulable subgroups not only at a divergent branch
+but also at a divergent load, so that the lanes which hit in cache proceed
+while the lanes which missed wait; the subgroups then reconverge
+opportunistically. The proposal is instructive for this chapter's argument
+because it is the first suggestion that the fix for divergence is to relax the
+warp as the unit of scheduling --- a decade before Volta did precisely that,
+for a different reason.
+
+\section{The deadlock the old model permitted}
+\label{sec:ch5-deadlock}
+
+Everything so far has cost throughput. The pre-Volta model also had a
+correctness hazard, and it is the sharpest illustration in the paper of the
+difference between the SIMT abstraction and the SIMT implementation. The
+programming model of \cref{ch:cuda} presents threads as independent, so a
+programmer who has read \bca{12.4.3} on locks and memory consistency will
+write the code in \cref{lst:ch5-spinlock} and expect it to work. On a machine
+with one program counter per warp it does not work: it hangs.
+
+\begin{lstlisting}[caption={A textbook test-and-set spin lock. Every thread in
+a warp executes it correctly on a machine with one program counter per thread,
+and this exact code deadlocks on a machine with one program counter per warp
+whenever two threads of the same warp contend for the lock.},
+label={lst:ch5-spinlock}]
+__device__ int lock = 0;
+
+__device__ void accumulate(float *bin, int slot, float v)
+{
+    // Acquire: spin until this thread wins the compare-and-swap.
+    while (atomicCAS(&lock, 0, 1) != 0)
+        ;                       // (*@\textcolor{simtred}{\bfseries backward branch: divergent}@*)
+
+    bin[slot] += v;             // critical section
+
+    atomicExch(&lock, 0);       // release
+}
+\end{lstlisting}
+
+The reasoning is worth setting out slowly, because the deadlock is
+deterministic rather than a race. Suppose two or more lanes of one warp reach
+the \code{atomicCAS}. The atomic itself is serialised correctly by the memory
+system, so exactly one lane observes the return value $0$ and acquires the
+lock. That lane's loop predicate is now false and it wants to leave the loop;
+the other lanes' predicates are true and they want to branch backwards. The
+warp has diverged on a backward branch.
+
+Now recall how \cref{sec:ch5-stack} handles a loop. The reconvergence point of
+a \code{while} loop is the instruction after it, so the hardware keeps the
+still-looping lanes as the active top-of-stack entry and defers the exited
+lanes to the entry beneath, popping only when the looping mask becomes empty.
+That is exactly the behaviour that makes an ordinary data-dependent loop
+correct --- it is the mechanism behind \cref{eq:ch5-loop} --- and it is fatal
+here. The lock holder is the deferred entry, so it cannot execute, so it
+cannot reach \code{atomicExch}, so the lock is never released, so the spinning
+mask never empties, so the deferred entry is never scheduled.
+\cref{fig:ch5-deadlock} draws the cycle.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  \node[badblk, minimum width=46mm, minimum height=13mm] (spin) at (0,0)
+    {\textbf{Active} (top of stack)\\ lanes $1..31$: \code{atomicCAS} fails\\
+     branch back, mask stays non-empty};
+  \node[idleblk, minimum width=46mm, minimum height=13mm] (hold) at (8.4,0)
+    {\textbf{Deferred} (stack entry below)\\ lane $0$: holds the lock\\
+     PC frozen before \code{atomicExch}};
+  \node[ctrlblk, minimum width=40mm] (pop) at (4.2,-2.5)
+    {pop condition: active mask empty};
+  \node[memblk, minimum width=40mm] (rel) at (4.2,2.5)
+    {\code{lock} stays $1$ in global memory};
+
+  \draw[ctrlflow] (spin.east) -- node[note, above]{never empties} (hold.west);
+  \draw[ctrlflow] (hold.south) -- (pop.east);
+  \draw[ctrlflow] (pop.west) -- (spin.south);
+  \draw[dataflow] (hold.north) -- (rel.east);
+  \draw[dataflow] (rel.west) -- (spin.north);
+  \node[note, anchor=north, align=center] at (4.2,-3.3)
+    {a cycle with no external event that can break it:\\
+     the scheduler is not permitted to preempt the top entry};
+\end{tikzpicture}
+\caption[The pre-Volta spin-lock deadlock as a circular wait between two groups of one warp]{The pre-Volta spin-lock deadlock as a circular wait between two
+groups of one warp. Nothing here is a race: the reconvergence stack gives the
+top entry unconditional priority, so the lock holder can only run after the
+spinners exit, and the spinners can only exit after the lock holder runs. The
+hazard is a consequence of scheduling groups of lanes rather than threads.}
+\label{fig:ch5-deadlock}
+\end{figure}
+
+The general form of this hazard, and a hardware scheme that detects and
+resolves it, is given by \citet{eltantawy2016mimd}, who observe that the SIMT
+stack denies the forward-progress guarantee that any MIMD synchronisation
+idiom presumes: a thread that has been deferred has no bound on when it will
+run. \citet{eltantawy2014multipath} attack the same structural problem from
+the throughput side, replacing the single stack with a scalable multi-path
+structure that can hold several diverged paths simultaneously eligible for
+issue, which both improves efficiency and removes the strict priority that
+causes the deadlock. The practical consequence before Volta was a documented
+prohibition: correct CUDA code did not use lane-level locks, and
+warp-cooperative algorithms were written with the warp, not the thread, as the
+unit of synchronisation.
+
+\section{Volta and independent thread scheduling}
+\label{sec:ch5-volta}
+
+Volta replaced the per-warp program counter with a per-thread program counter
+and per-thread call stack, a change NVIDIA calls independent thread scheduling
+\citep{choquette2018volta,nvidia_volta_whitepaper}. The scheduler may now
+issue an instruction to any subset of a warp's threads that happen to be at
+the same program counter, and it may interleave those subsets in any order.
+Because no thread can be indefinitely deferred, forward progress is
+guaranteed, and \cref{lst:ch5-spinlock} becomes a correct program
+\citep{nvidia_cuda_guide}.
+
+Volta also adds a convergence optimiser, whose job is to notice that diverged
+groups have reached a common instruction and to regroup them so that the mask
+widens again \citep{choquette2018volta}. This matters because per-thread
+program counters remove the guarantee that lanes reconverge at the
+post-dominator; without an active mechanism to pull them back together, a
+kernel could stay diverged long after the source-level branch had joined.
+
+It is easy to overread the change, so it is worth being exact about what did
+not happen. The datapath is still thirty-two lanes wide and still driven by
+one instruction issue per cycle per scheduler, so \cref{eq:ch5-efficiency}
+still applies unchanged and every model in
+\cref{sec:ch5-fetch,sec:ch5-model} is still the right first-order account of
+the cost. Independent thread scheduling reorders the phases of
+\cref{fig:ch5-ifelse-timeline}; it does not remove them.
+\cref{fig:ch5-its-timelines} makes the point by drawing the same divergent
+code both ways: the total number of issue slots is identical.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  % ---- pre-Volta -------------------------------------------------------
+  \node[lbl, anchor=west] at (0,1.55) {\textbf{Pre-Volta:} reconvergence stack
+    executes one side, then the other};
+  \node[okblk,  minimum width=13mm] (a0) at (0.7,0.85)  {\code{P} (32)};
+  \node[badblk, minimum width=13mm] (a1) at (2.2,0.85)  {\code{A1} (12)};
+  \node[badblk, minimum width=13mm] (a2) at (3.7,0.85)  {\code{A2} (12)};
+  \node[badblk, minimum width=13mm] (a3) at (5.2,0.85)  {\code{A3} (12)};
+  \node[badblk, minimum width=13mm] (a4) at (6.7,0.85)  {\code{B1} (20)};
+  \node[badblk, minimum width=13mm] (a5) at (8.2,0.85)  {\code{B2} (20)};
+  \node[okblk,  minimum width=13mm] (a6) at (9.7,0.85)  {\code{C} (32)};
+  \node[note, anchor=west, align=left] at (10.5,0.85)
+    {7 slots\\ $\mathcal{E}=0.625$};
+
+  % ---- Volta -----------------------------------------------------------
+  \node[lbl, anchor=west] at (0,-0.55) {\textbf{Volta ITS:} per-thread PCs, so
+    the scheduler may interleave the sides};
+  \node[okblk,  minimum width=13mm] (b0) at (0.7,-1.25)  {\code{P} (32)};
+  \node[badblk, minimum width=13mm] (b1) at (2.2,-1.25)  {\code{A1} (12)};
+  \node[badblk, minimum width=13mm] (b2) at (3.7,-1.25)  {\code{B1} (20)};
+  \node[badblk, minimum width=13mm] (b3) at (5.2,-1.25)  {\code{A2} (12)};
+  \node[badblk, minimum width=13mm] (b4) at (6.7,-1.25)  {\code{B2} (20)};
+  \node[badblk, minimum width=13mm] (b5) at (8.2,-1.25)  {\code{A3} (12)};
+  \node[okblk,  minimum width=13mm] (b6) at (9.7,-1.25)  {\code{C} (32)};
+  \node[note, anchor=west, align=left] at (10.5,-1.25)
+    {7 slots\\ $\mathcal{E}=0.625$};
+
+  \draw[timeaxis] (0.1,-2.05) -- (10.3,-2.05);
+  \node[note, anchor=north] at (5.2,-2.2) {issue slots (time)};
+  \draw[ctrlflow] (b6.north) -- ++(0,0.45)
+    node[note, anchor=south, align=center]{convergence\\ optimiser regroups};
+  \node[note, anchor=north west, text width=110mm, align=left] at (0,-2.65)
+    {The two schedules cost the same number of issue slots. What differs is
+     that under independent thread scheduling neither group can be starved by
+     the other, so a lane holding a lock in \code{A1} reaches its release even
+     if the lanes in \code{B1} spin forever.};
+\end{tikzpicture}
+\caption[The same divergent \code{if}--\code{else} scheduled by the reconvergence stack and by\,\ldots]{The same divergent \code{if}--\code{else} scheduled by the
+reconvergence stack and by Volta's independent thread scheduling. The issue
+slot count and hence the efficiency are identical, because the datapath is
+still thirty-two lanes wide and still fed by one instruction per cycle;
+what independent thread scheduling buys is the impossibility of starvation,
+not a recovery of throughput.}
+\label{fig:ch5-its-timelines}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption[What independent thread scheduling changed and what it left alone]{What independent thread scheduling changed and what it left alone.
+The left-hand column is a correctness ledger and the right-hand column is a
+performance ledger; Volta paid a small amount of the first to buy none of the
+second, which is the right trade because the deadlock of
+\cref{sec:ch5-deadlock} was unbounded harm and divergence is a bounded
+inefficiency.}
+\label{tab:ch5-its-changed}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Property & Pre-Volta (Tesla--Pascal) & Volta and later \\
+\midrule
+Program counter & one per warp & one per thread, plus per-thread call stack \\
+Divergence bookkeeping & reconvergence stack, immediate post-dominator &
+  per-thread PCs plus a convergence optimiser \\
+Forward progress & not guaranteed; a deferred group may never run &
+  guaranteed for every thread \\
+Fine-grained locks & deadlock (\cref{lst:ch5-spinlock}) & correct \\
+Reconvergence & implicit and automatic at the post-dominator &
+  best-effort; must be requested with \code{\_\_syncwarp()} \\
+Warp-synchronous idioms & worked by accident on lock-step hardware &
+  undefined; require the \code{\_sync} intrinsics \\
+\midrule
+Datapath width & 32 lanes & 32 lanes \\
+Instructions issued per cycle & one per scheduler & one per scheduler \\
+Cost of a divergent branch & \cref{eq:ch5-twoway} & \cref{eq:ch5-twoway},
+  unchanged \\
+Cost of an $n$-way dispatch & \cref{eq:ch5-switch} & \cref{eq:ch5-switch},
+  unchanged \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The other half of the change is a liability rather than an asset, and it
+caught a great deal of existing code. Before Volta, lanes of a warp advanced
+in lock step, so a programmer could write a warp-level reduction with no
+synchronisation at all and rely on the hardware. Under independent thread
+scheduling that reliance is unfounded: two groups of the same warp may be at
+different instructions for an unbounded interval, so a value written by one
+group is not guaranteed visible to the other. Reconvergence became something
+to request rather than something to assume, which is why
+\code{\_\_syncwarp()} exists and why the legacy warp intrinsics were replaced
+wholesale by \code{\_\_shfl\_sync()}, \code{\_\_ballot\_sync()},
+\code{\_\_any\_sync()} and their relatives, each taking an explicit
+participating mask \citep{nvidia_cuda_guide}. The bargain of
+\cref{ch:simt-vs-simd} was renegotiated here in a small but real way: the
+programmer gained the right to write independent control flow and lost the
+right to assume implicit lock step.
+
+\section{Writing code that does not diverge}
+\label{sec:ch5-writing}
+
+The models above license a small number of transformations, all of which are
+attempts to move a branch from the interior of
+\cref{fig:ch5-branch-efficiency} to one of its endpoints. Five are worth
+stating with an example each.
+
+\paragraph{Make the condition warp-uniform by aligning data to warp
+boundaries.} The boundary check \code{if (i < n) \{ \dots \}} in every
+grid-stride kernel is divergent only in the warps that straddle $n$. For
+$n = 1000$ and a block of $256$ threads the launch covers
+$\lceil 1000/32 \rceil = 32$ warps, of which exactly one --- the warp holding
+indices $992$ to $1023$ --- has a mixed mask. At most $1/32 = 3.1\%$ of the
+warps diverge, and the branch is effectively free. The same check applied to a
+per-lane data property rather than to the index would diverge in every warp.
+The transformation, therefore, is to arrange that whatever a branch tests be a
+function of \code{threadIdx.x / 32} rather than of \code{threadIdx.x}.
+
+\paragraph{Replace a short branch with arithmetic so the compiler predicates
+it.} A branch whose body is one or two instructions costs more in control than
+it saves in work, and both the compiler and the programmer should turn it into
+a select \citep{nvidia_best_practices}. \cref{lst:ch5-predication} shows the
+rewrite. Predication does not
+make the disabled lanes useful --- they still retire nothing --- but it removes
+the second phase entirely, so a two-instruction \code{if}--\code{else}
+predicated into two guarded instructions issues two slots rather than four,
+and \cref{eq:ch5-twoway} no longer applies because there is no branch.
+
+\begin{lstlisting}[caption={Three rewrites that remove a branch rather than
+balancing it. Each right-hand form issues a fixed number of instructions with
+a full mask, so its cost is independent of how the lanes of the warp happen to
+split.}, label={lst:ch5-predication}]
+// (*@\textcolor{simtred}{divergent}@*): a two-instruction body behind a lane-varying branch
+if (x[i] < 0.0f) { x[i] = 0.0f; }
+// (*@\textcolor{simtgreen}{branchless}@*): one full-mask instruction, no reconvergence
+x[i] = fmaxf(x[i], 0.0f);
+
+// (*@\textcolor{simtred}{divergent}@*): selecting between two cheap expressions
+float s;
+if (flag[i]) s = a[i] * b[i];
+else         s = a[i] + b[i];
+// (*@\textcolor{simtgreen}{branchless}@*): compute both, select with a predicate
+float p = a[i] * b[i], q = a[i] + b[i];
+float s = flag[i] ? p : q;
+
+// (*@\textcolor{simtred}{divergent}@*): loop-invariant test evaluated every iteration
+for (int k = 0; k < K; ++k)
+    acc += beta_is_zero ? f(k) : beta * f(k);
+// (*@\textcolor{simtgreen}{hoisted}@*): one warp-uniform branch outside the loop
+if (beta_is_zero) for (int k = 0; k < K; ++k) acc += f(k);
+else              for (int k = 0; k < K; ++k) acc += beta * f(k);
+\end{lstlisting}
+
+\paragraph{Sort or bin the work so that a warp's lanes take the same path.}
+When the condition cannot be made a function of the warp index in place, it
+can often be made so by permuting the work. \cref{lst:ch5-divergent} and
+\cref{lst:ch5-binned} give the pair. The divergent version tests a per-element
+flag, so if the flags are randomly distributed then essentially every warp
+diverges and, by the argument after \cref{eq:ch5-twoway}, essentially every
+warp runs at $\mathcal{E} \approx 1/2$ through the branch. The binned version
+consumes a permutation in which all class-A elements precede all class-B
+elements, so of the $\lceil N/32 \rceil$ warps at most one straddles the
+boundary: for $N = 10^6$ that is one warp in $\lceil 10^6/32 \rceil = 31250$.
+The cost is the pass that builds the permutation, which is why this
+transformation pays only when the same classification is reused across many
+kernel launches.
+
+\begin{lstlisting}[caption={The divergent form. The predicate is a property of
+the element rather than of the lane index, so the mask is reduced in every
+warp whose elements are not all of one class, and the warp pays for both
+bodies.}, label={lst:ch5-divergent}]
+__global__ void apply_scattered(const float *__restrict__ x,
+                                const int   *__restrict__ flag,
+                                float *__restrict__ y, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+
+    if (flag[i]) {                  // (*@\textcolor{simtred}{\bfseries lane-varying: diverges}@*)
+        y[i] = heavy_path_a(x[i]);  // n_T instructions
+    } else {
+        y[i] = heavy_path_b(x[i]);  // n_N instructions
+    }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[caption={The warp-uniform rewrite. A prior pass has sorted
+the indices so that all class-A elements precede all class-B elements, which
+makes the predicate a function of the warp index; exactly one warp in
+$\lceil n/32 \rceil$ straddles the boundary and diverges.},
+label={lst:ch5-binned}]
+__global__ void apply_binned(const float *__restrict__ x,
+                             const int   *__restrict__ perm,
+                             float *__restrict__ y, int n_a, int n)
+{
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+
+    int i = perm[t];                // perm: class A in [0,n_a), class B after
+
+    if (t < n_a) {                  // (*@\textcolor{simtgreen}{\bfseries warp-uniform except at t = n\_a}@*)
+        y[i] = heavy_path_a(x[i]);
+    } else {
+        y[i] = heavy_path_b(x[i]);
+    }
+}
+\end{lstlisting}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  % ---------------- scattered layout ------------------------------------
+  \node[lbl, anchor=east] at (-0.25,0.9) {scattered};
+  \foreach \i in {0,2,5,8,11,13,16,19,22,24,27,30,33,35,38,41,44,46,49,52,55,%
+                  57,60,63,66,68,71,74,77,79,82,85,88,90,93,96,99,101,104,%
+                  107,110,112,115,118,121,123,126}
+    \node[warmcell, minimum size=0pt, minimum width=0.95mm,
+          minimum height=4.5mm, inner sep=0pt] at ({0.1*\i},0.9) {};
+  \foreach \i in {1,3,4,6,7,9,10,12,14,15,17,18,20,21,23,25,26,28,29,31,32,34,%
+                  36,37,39,40,42,43,45,47,48,50,51,53,54,56,58,59,61,62,64,65,%
+                  67,69,70,72,73,75,76,78,80,81,83,84,86,87,89,91,92,94,95,97,%
+                  98,100,102,103,105,106,108,109,111,113,114,116,117,119,120,%
+                  122,124,125,127}
+    \node[memcell, minimum size=0pt, minimum width=0.95mm,
+          minimum height=4.5mm, inner sep=0pt] at ({0.1*\i},0.9) {};
+  \foreach \g in {0,1,2,3} {
+    \node[badblk, fill=none, minimum width=32.5mm, minimum height=7mm]
+      at ({3.2*\g+1.55},0.9) {};
+    \node[note] at ({3.2*\g+1.55},1.72) {warp \g: mixed};
+  }
+  \node[note, anchor=west] at (13.1,0.9) {$\mathcal{E}\approx\tfrac12$};
+
+  % ---------------- sorted layout ---------------------------------------
+  \node[lbl, anchor=east] at (-0.25,-1.1) {sorted};
+  \foreach \i in {0,...,46}
+    \node[warmcell, minimum size=0pt, minimum width=0.95mm,
+          minimum height=4.5mm, inner sep=0pt] at ({0.1*\i},-1.1) {};
+  \foreach \i in {47,...,127}
+    \node[memcell, minimum size=0pt, minimum width=0.95mm,
+          minimum height=4.5mm, inner sep=0pt] at ({0.1*\i},-1.1) {};
+  \foreach \g/\sty/\txt in {0/okblk/{uniform}, 1/badblk/{mixed},
+                            2/okblk/{uniform}, 3/okblk/{uniform}} {
+    \node[\sty, fill=none, minimum width=32.5mm, minimum height=7mm]
+      at ({3.2*\g+1.55},-1.1) {};
+    \node[note] at ({3.2*\g+1.55},-1.92) {warp \g: \txt};
+  }
+  \node[note, anchor=west] at (13.1,-1.1) {$\mathcal{E}\approx 1$};
+
+  \node[note, anchor=west] at (-0.25,-2.6)
+    {\textcolor{simtorange!85!black}{orange} = class A,
+     \textcolor{simtblue!80!black}{blue} = class B;
+     the permutation moves the class boundary from every warp into exactly one};
+\end{tikzpicture}
+\caption[The binning transformation of \cref{lst:ch5-divergent} and \cref{lst:ch5-binned}, drawn for\,\ldots]{The binning transformation of \cref{lst:ch5-divergent} and
+\cref{lst:ch5-binned}, drawn for 128 elements in four warps under the assumed
+assignment ``class A iff $7i \bmod 11 < 4$'', which puts 47 elements in class A
+and leaves every warp mixed. Sorting by class does not change the work done; it
+changes how many warps have to pay \cref{eq:ch5-twoway} for it, here from four
+out of four to one out of four.}
+\label{fig:ch5-binning}
+\end{figure}
+
+\paragraph{Hoist a loop-invariant condition out of the loop.} The third pair in
+\cref{lst:ch5-predication} shows the case. A condition that does not change
+across iterations should be tested once; if it is also warp-uniform, hoisting
+converts $K$ divergent tests into one free one. This is the transformation
+that the SGEMM kernels of \cref{ch:sgemm} rely on for their epilogue handling,
+where a boundary test that would otherwise sit in the innermost loop is lifted
+into a choice between two specialised loop bodies.
+
+\paragraph{Compute the group decision explicitly with warp vote, ballot and
+shuffle.} Sometimes the right answer is not to avoid the divergence but to
+inspect it. \code{\_\_ballot\_sync()} returns the mask of lanes for which a
+predicate holds, \code{\_\_popc()} counts them, and \code{\_\_all\_sync()} and
+\code{\_\_any\_sync()} reduce the mask to a single warp-uniform boolean
+\citep{nvidia_cuda_guide}. A kernel can therefore test whether a branch would
+in fact be uniform and take a specialised path if so, as in
+\cref{lst:ch5-ballot}, turning a guess about the data into a warp-uniform
+branch on a computed value. The same primitives are how warp-level reductions
+and scans are written after Volta, since \cref{sec:ch5-volta} removed the
+implicit lock step they used to rely on.
+
+\begin{lstlisting}[caption={Using the warp vote primitives to convert a
+possibly divergent branch into a warp-uniform one. The two fast paths run at
+$\mathcal{E} = 1$ by construction; only the mixed case pays
+\cref{eq:ch5-twoway}, and the kernel now knows which case it is in.},
+label={lst:ch5-ballot}]
+const unsigned FULL = 0xffffffffu;
+
+int pred = predicate(x[i]);
+unsigned vote = __ballot_sync(FULL, pred);   // one bit per lane
+
+if (vote == FULL) {                          // (*@\textcolor{simtgreen}{all lanes agree}@*)
+    y[i] = fast_path_all(x[i]);              // E = 1
+} else if (vote == 0u) {                     // (*@\textcolor{simtgreen}{all lanes agree}@*)
+    y[i] = fast_path_none(x[i]);             // E = 1
+} else {                                     // (*@\textcolor{simtred}{genuinely mixed}@*)
+    int n_hot = __popc(vote);                // how badly, in lanes
+    y[i] = pred ? slow_path_a(x[i]) : slow_path_b(x[i]);
+}
+__syncwarp();                                // reconvergence is explicit now
+\end{lstlisting}
+
+\begin{table}[htbp]
+\centering
+\caption[The divergence-reduction techniques, the situation each addresses, and what each actually\,\ldots]{The divergence-reduction techniques, the situation each addresses,
+and what each actually costs. None of them recovers the wasted issue slots
+after the fact; every one of them is an attempt to move the branch to an
+endpoint of \cref{fig:ch5-branch-efficiency} before it is executed.}
+\label{tab:ch5-techniques}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Technique & Situation it addresses & Cost it incurs \\
+\midrule
+Align data to warp boundaries &
+  Condition is a function of a linear index, as in a boundary check &
+  None; at most one warp per launch diverges \\
+Predication or select &
+  Branch body is one or two cheap instructions &
+  Both sides always executed; wasteful if one side is long \\
+Sort or bin the work &
+  Condition is a stable property of the element, reused across launches &
+  A permutation pass plus an indirect load per element \\
+Hoist a loop-invariant test &
+  Condition does not change across iterations of a loop &
+  Code duplication: one specialised loop body per outcome \\
+Warp vote and ballot &
+  Uniformity is likely but not guaranteed &
+  One ballot instruction plus a third code path \\
+Warp shuffle in place of \smem{} &
+  Lanes need each other's values within a group of 32 &
+  Restricted to a single warp; needs an explicit mask \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{What the bargain still costs}
+\label{sec:ch5-ledger}
+
+\cref{tab:ch5-ledger} totals the account. The pattern across its rows is
+consistent: each cost of divergence has been attacked, none has been removed,
+and the residue in every row is the same single fact, that a shared
+instruction fetch admits exactly one program counter at a time. Volta's
+per-thread program counters are the strongest response the architecture has
+made, and they bought a correctness guarantee rather than throughput; the
+research proposals that would have bought throughput --- dynamic warp
+formation, thread frontiers, multi-path execution, warp subdivision
+\citep{fung2007dwf,diamos2011threadfrontiers,eltantawy2014multipath,meng2010warpsubdivision}
+--- all founder on the same obstacle, that re-associating lanes with
+register-file slices at run time costs a crossbar the design cannot afford.
+
+\begin{table}[htbp]
+\centering
+\caption[The ledger of the bargain as it stands after fifteen years of mitigation]{The ledger of the bargain as it stands after fifteen years of
+mitigation. Every row has the same residue, because every row has the same
+cause: one fetch, one program counter, thirty-two lanes. The last row is the
+one \cref{ch:tensor-cores} takes up.}
+\label{tab:ch5-ledger}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+What divergence costs & What the architecture did about it & What remains
+irreducible \\
+\midrule
+Issue slots: a two-way branch on equal bodies halves $\mathcal{E}$
+  (\cref{eq:ch5-twoway}) &
+  Compiler predication of short bodies; a convergence optimiser that widens
+  the mask as early as it can &
+  Both bodies are still fetched, decoded and issued once \\
+An $n$-way dispatch reduces $\mathcal{E}$ to $1/n_{\mathrm{occ}}$
+  (\cref{eq:ch5-switch}) &
+  Nothing in hardware; the burden is on the programmer to bin the work &
+  Distinct paths are serialised, however few lanes take each \\
+A data-dependent loop reduces $\mathcal{E}$ to $\bar t/\max_i t_i$
+  (\cref{eq:ch5-loop}) &
+  Dynamic warp subdivision and multi-path proposals, none shipped &
+  The warp retires only when its slowest lane does \\
+Correlated loss of coalescing (\cref{ch:memory}) &
+  Larger caches, sectored transactions, asynchronous copy &
+  Irregular addresses still cost $n_{\mathrm{txn}}$ transactions \\
+Deadlock under fine-grained locking (\cref{sec:ch5-deadlock}) &
+  Per-thread program counters and a forward-progress guarantee
+  \citep{choquette2018volta} &
+  Nothing: this cost was actually paid off, at the price of explicit
+  \code{\_\_syncwarp()} \\
+Data-dependent control flow exists at all &
+  Widen the unit of work until it has none &
+  Only applies to workloads that admit such a unit \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The last row of \cref{tab:ch5-ledger} is the one that leads out of this
+chapter, and it is the most interesting because it is not a mitigation but a
+change of subject. If divergence is the price of letting a lane decide its own
+next instruction, then the way to stop paying is to define a unit of work in
+which no lane decides anything. A matrix-multiply-accumulate over a fixed tile
+is exactly such a unit: its control flow is a triply nested loop with
+compile-time bounds, identical for every participating thread, containing no
+data-dependent branch whatsoever. \cref{ch:tensor-cores} takes up that
+observation, and the measured study in \cref{ch:sgemm} shows what it takes to
+keep an ordinary SIMT kernel's control flow warp-uniform in the first place.
+
+That is the bargain, stated as a bill. The GPU sells throughput per unit area
+and per unit energy at a price denominated in issue slots, and the price is
+charged whenever the lanes of a warp disagree. A programmer who arranges that
+they agree gets the full width of the machine; a programmer who does not gets
+a very expensive scalar processor. Neither outcome is a property of the
+compiler or of any particular chip. Both follow from \cref{eq:ch5-efficiency},
+which is to say from the decision, made once in 2006 and never revisited, to
+amortise one instruction fetch over thirty-two lanes.

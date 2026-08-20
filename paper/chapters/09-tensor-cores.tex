@@ -1,0 +1,1186 @@
+% ---------------------------------------------------------------------------
+% Chapter 9 -- Tensor cores               budget: 14 pages
+% ---------------------------------------------------------------------------
+\chapter{Tensor Cores and the Domain-Specific Turn}
+\label{ch:tensor-cores}
+
+\textbookmap{Primary: \bca{8.2}, \bca{8.4}, \bca{8.4.2}, \bca{8.4.3} and
+\bca{8.5} for floating-point formats, rounding and error accumulation;
+\bca{10.10} and \bca{10.10.5} for power, energy and the $ED^2$ metric.
+Secondary: \bcaapp{B}, \bca{B.3} for the placement of a specialised unit
+inside the multiprocessor.}
+
+Every optimisation in \cref{ch:sgemm} works by moving the binding constraint
+somewhere else. Coalescing moves it off the memory bus; tiling in \smem{}
+moves it off the L2; register blocking moves it off the scratchpad. When the
+last of those moves has been made, the constraint that remains is the scalar
+datapath itself: the inner loop is a dense, branch-free sequence of fused
+multiply-adds, the arithmetic units are close to their issue limit, and the
+register file is delivering three operands for every two floating-point
+operations. There is no further reuse to extract, because the reuse problem
+has been solved. The only remaining move is to change what a single
+instruction means.
+
+That is the move the tensor core makes. It replaces the scalar fused
+multiply-add with a small matrix multiply-accumulate, so that one instruction
+issue and one round of operand fetch cover hundreds or thousands of
+floating-point operations instead of two. This chapter derives why that
+amortisation is the whole point, states precisely what the unit computes and
+in which formats, contrasts it with the systolic alternative of
+\citet{jouppi2017tpu}, works through the numerical consequences of multiplying
+narrow and accumulating wide, and then shows that the resulting design pushes
+the bottleneck back out to operand supply --- which is what the Hopper
+generation's copy engine and shared-memory-sourced matrix instructions exist
+to address. The chapter closes by relating the domain-specific turn to the
+paper's thesis: the original \simt{} bargain sold per-lane control flow for
+arithmetic density, and this is a second sale of the same kind, with
+generality of the operation as the currency.
+
+\begin{keypoint}{The claim of this chapter}
+A matrix instruction is not primarily a faster multiplier. It is an
+amortisation device: it spreads one instruction fetch and one operand-fetch
+event over $2MNK$ floating-point operations instead of over two, and in doing
+so it removes data-dependent control flow from the innermost loop entirely.
+The price is that the unit computes exactly one operation, on exactly one
+family of tile shapes, and is dark otherwise.
+\end{keypoint}
+
+% ===========================================================================
+\section{Why a scalar datapath runs out}
+\label{sec:ch9-scalar-limit}
+
+Consider the inner loop that \cref{ch:sgemm} arrives at after register
+blocking. Each thread holds a $T_M \times T_N$ sub-tile of $\matC$ in
+registers, reads $T_M$ elements of $\matA$ and $T_N$ elements of $\matB$ from
+\smem{}, and issues $T_M T_N$ fused multiply-adds. The memory traffic per
+useful operation is already small; what is not small is the register traffic.
+
+A scalar fused multiply-add computes $d \leftarrow a\cdot b + c$. It performs
+two floating-point operations, one multiply and one add, and to do so it must
+read three source registers and write one destination. Issued warp-wide over
+$W = 32$ lanes, one instruction therefore delivers
+\begin{equation}
+  \label{eq:ch9-ffma-count}
+  32 \times 2 = 64 \text{ FLOP}
+  \qquad\text{for}\qquad
+  32 \times 3 = 96 \text{ 32-bit register reads,}
+\end{equation}
+which is $96/64 = 1.5$ register reads per floating-point operation. That
+ratio is a property of the instruction, not of the program: no amount of
+tiling, unrolling or vectorising changes it, because it follows from the
+arity of the operation. If the accumulator is held in place across the
+reduction so that $c$ and $d$ are the same register and the read is folded
+into the write port, the ratio improves only to $1.0$. Either way it is
+fixed, and it is high. The register file must sustain roughly one operand
+per operation forever.
+
+A matrix instruction breaks that arithmetic because the operation count grows
+as the product of three tile dimensions while the operand count grows as the
+sum of three tile areas. For a tile of shape $M\times N\times K$ the
+instruction performs $2MNK$ floating-point operations and consumes
+$MK + KN$ multiplicand elements plus $MN$ accumulator elements. Take the
+$16\times 8\times 8$ shape with binary16 multiplicands and binary32
+accumulators. The multiplicands occupy
+$16\cdot 8 + 8\cdot 8 = 192$ half-precision values, which is $96$ 32-bit
+registers because two halves are packed per register, and the accumulator
+occupies $16\cdot 8 = 128$ single-precision values in $128$ registers. So
+\begin{equation}
+  \label{eq:ch9-mma-count}
+  2 \cdot 16 \cdot 8 \cdot 8 = 2048 \text{ FLOP}
+  \qquad\text{for}\qquad
+  96 + 128 = 224 \text{ 32-bit register reads,}
+\end{equation}
+which is $0.109$ reads per operation: a factor of $13.7$ better than the
+scalar case.
+
+The mechanism is reuse inside the unit, and it has a closed form worth
+recording. The tile performs $MNK$ multiply-accumulate pairs from
+$K(M+N)$ multiplicand elements, so the number of products extracted per
+multiplicand element fetched is
+\begin{equation}
+  \label{eq:ch9-reuse}
+  \frac{MNK}{K(M+N)} = \frac{MN}{M+N},
+\end{equation}
+independent of the reduction depth $K$. \Cref{fig:ch9-reuse} shows why: each
+element of $\matA$ participates in $N$ products and each element of $\matB$ in
+$M$. For the $16\times 8$ output tile this is $128/24 = 5.33$ products per
+fetched element, against $0.5$ for a scalar fused multiply-add, which reads two
+multiplicands to form one product. Two things follow. Deepening the tile in
+$K$ buys instruction-issue amortisation but no multiplicand reuse at all, and
+the only way to raise reuse is to enlarge the output tile --- which is exactly
+what enlarges the accumulator, and hence the register pressure.
+
+\Cref{tab:ch9-operand-amortisation} carries the same count
+through the shapes that the instruction set actually provides, and
+\cref{fig:ch9-amortisation} plots the result. Two separate amortisations are
+visible in the table and they should not be confused. The instruction-issue
+amortisation is the ratio of floating-point operations to instruction fetches,
+and it grows with the whole tile volume $MNK$. The operand amortisation is
+the ratio of operations to register reads, and it grows more slowly because
+the accumulator term $MN$ scales with area rather than volume.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\sffamily\tiny]
+    % ---- A ----------------------------------------------------------------
+    \foreach \r in {0,...,3}{
+      \foreach \c in {0,...,3}{
+        \node[memcell] at (\c*0.52, -\r*0.52) {};
+      }
+    }
+    \foreach \c in {0,...,3}{
+      \node[warmcell] at (\c*0.52, -0.52) {};
+    }
+    \node[hdr] at (0.78, 0.55) {$\matA$};
+    \node[note, align=center] at (0.78, -2.25) {row $i$ is fetched once\\ and used in $N$ products};
+
+    % ---- B ----------------------------------------------------------------
+    \begin{scope}[xshift=38mm]
+      \foreach \r in {0,...,3}{
+        \foreach \c in {0,...,3}{
+          \node[memcell] at (\c*0.52, -\r*0.52) {};
+        }
+      }
+      \foreach \r in {0,...,3}{
+        \node[warmcell] at (1.04, -\r*0.52) {};
+      }
+      \node[hdr] at (0.78, 0.55) {$\matB$};
+      \node[note, align=center] at (0.78, -2.25) {column $j$ is fetched once\\ and used in $M$ products};
+    \end{scope}
+
+    % ---- D ----------------------------------------------------------------
+    \begin{scope}[xshift=76mm]
+      \foreach \r in {0,...,3}{
+        \foreach \c in {0,...,3}{
+          \node[cell] at (\c*0.52, -\r*0.52) {};
+        }
+      }
+      \node[hotcell] at (1.04, -0.52) {};
+      \node[hdr] at (0.78, 0.55) {$\matD$};
+      \node[note, align=center] at (0.78, -2.25) {one accumulator element\\ per $(i,j)$ pair};
+    \end{scope}
+
+    \draw[dataflow] (1.92,-0.52) -- (3.44,-0.52);
+    \draw[dataflow] (5.72,-0.52) -- (7.24,-0.52);
+    \node[note, anchor=north, align=center, text width=110mm] at (4.4,-2.9)
+      {$MNK$ products from $K(M+N)$ multiplicand elements gives
+       $MN/(M+N)$ products per element fetched, independent of $K$;
+       a scalar fused multiply-add manages $0.5$.};
+  \end{tikzpicture}
+  \caption[The amortisation comes from reuse inside the tile rather than from a faster multiplier: one\,\ldots]{The amortisation comes from reuse inside the tile rather than from a
+  faster multiplier: one fetched row of $\matA$ is consumed by $N$ products and
+  one fetched column of $\matB$ by $M$, so raising reuse means enlarging the
+  output tile, and enlarging the output tile is exactly what enlarges the
+  accumulator that must live in registers.}
+  \label{fig:ch9-reuse}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption[Operand-fetch and instruction-issue amortisation, derived from the tile shapes and from the\,\ldots]{Operand-fetch and instruction-issue amortisation, derived from the
+  tile shapes and from the packing of narrow values into 32-bit registers. The
+  scalar fused multiply-add is fixed at $1.5$ register reads per
+  floating-point operation by the arity of the operation, so the only way to
+  reduce operand traffic per operation is to enlarge the unit of work; the
+  final column shows that narrowing the multiplicand format amortises further
+  still, because more elements pack into one register.}
+  \label{tab:ch9-operand-amortisation}
+  \small
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    Warp instruction & FLOP per & 32-bit operand & Reads per & Issue & Operand \\
+    (multiplicand format) & instruction & reads & FLOP & factor & factor \\
+    \midrule
+    \code{ffma} (binary32)              &   64 &  96 & $1.500$ & $1$   & $1.0$  \\
+    \code{mma.m16n8k8} (binary16)       & 2048 & 224 & $0.109$ & $32$  & $13.7$ \\
+    \code{mma.m16n8k16} (binary16)      & 4096 & 320 & $0.078$ & $64$  & $19.2$ \\
+    \code{wmma} $16{\times}16{\times}16$ (binary16) & 8192 & 512 & $0.063$ & $128$ & $24.0$ \\
+    \code{mma.m16n8k32} (FP8 E4M3)      & 8192 & 320 & $0.039$ & $128$ & $38.4$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      simtbar,
+      width=0.78\linewidth, height=5.4cm,
+      bar width=12pt,
+      symbolic x coords={ffma, m16n8k8, m16n8k16, 16x16x16, m16n8k32},
+      xtick=data,
+      x tick label style={font=\sffamily\scriptsize},
+      ylabel={Operand amortisation vs.\ \code{ffma}},
+      ymin=0, ymax=44,
+      nodes near coords,
+      every node near coord/.append style={font=\sffamily\tiny},
+      ]
+      \addplot[draw=simtorange, fill=simtorange!35] coordinates {
+        (ffma,1.0) (m16n8k8,13.7) (m16n8k16,19.2) (16x16x16,24.0) (m16n8k32,38.4)
+      };
+    \end{axis}
+  \end{tikzpicture}
+  \caption[Register reads per floating-point operation fall by more than an order of magnitude the\,\ldots]{Register reads per floating-point operation fall by more than an
+  order of magnitude the moment the unit of work becomes a tile rather than a
+  scalar, and the gain is superlinear in the reduction depth $K$ because
+  operations scale with tile volume while accumulator traffic scales with tile
+  area. All values are derived from
+  \cref{tab:ch9-operand-amortisation}; none is measured.}
+  \label{fig:ch9-amortisation}
+\end{figure}
+
+% ===========================================================================
+\section{What the unit computes}
+\label{sec:ch9-what-it-computes}
+
+The operation is a matrix multiply-accumulate over a fixed tile, with the
+accumulator held in a wider format than the multiplicands:
+\begin{equation}
+  \label{eq:ch9-mma}
+  \matD \leftarrow \matA\matB + \matC,
+  \qquad
+  \matA \in \mathbb{F}_n^{M\times K},\quad
+  \matB \in \mathbb{F}_n^{K\times N},\quad
+  \matC, \matD \in \mathbb{F}_w^{M\times N},
+\end{equation}
+where $\mathbb{F}_n$ is a narrow format and $\mathbb{F}_w$ a wider one.
+\Cref{fig:ch9-mma-tiles} draws the shapes. The unit was introduced in the
+Volta generation \citep{choquette2018volta,nvidia_volta_whitepaper}, one
+generation of unification and eight of scaling after the unified shader core
+of \citet{lindholm2008tesla} established the scalar \simt{} pipeline that the
+matrix unit now sits beside.
+
+The property that matters architecturally is that the instruction is
+\emph{warp-synchronous}. It is issued once by a whole warp, and its operands
+are not held by any single lane: the $MK$ elements of $\matA$, the $KN$
+elements of $\matB$ and the $MN$ elements of $\matC$ are distributed across
+the register files of all $32$ lanes according to a fixed mapping.
+No lane holds a full row, a full column, or a full tile. This is why the
+instruction cannot be described in the scalar thread abstraction of
+\cref{ch:cuda} at all: it is the first instruction in the architecture whose
+semantics are defined on the warp rather than on the thread, and it therefore
+requires every lane of the warp to be active. \Cref{fig:ch9-block-placement}
+shows where the unit sits, which is the question \bca{B.3} asks of any
+functional unit: inside a processing block, fed by the same register-file
+partition and the same \smem{}/L1 bank array as the scalar lanes, and issued
+by the same warp scheduler.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\sffamily\scriptsize]
+    \node[alublk, minimum width=13mm, minimum height=26mm] (D) at (0,0) {$\matD$};
+    \node[hdr, above=1.2mm of D] {$M{\times}N$};
+    \node[note, below=1.2mm of D, text width=17mm] {accumulate\\$\mathbb{F}_w$ (wide)};
+
+    \node[lbl, right=3mm of D] (eq) {$\leftarrow$};
+
+    \node[memblk, minimum width=26mm, minimum height=26mm, right=3mm of eq] (A) {$\matA$};
+    \node[hdr, above=1.2mm of A] {$M{\times}K$};
+    \node[note, below=1.2mm of A, text width=24mm] {multiplicand\\$\mathbb{F}_n$ (narrow)};
+
+    \node[lbl, right=2.5mm of A] (times) {$\times$};
+
+    \node[memblk, minimum width=13mm, minimum height=26mm, right=2.5mm of times] (B) {$\matB$};
+    \node[hdr, above=1.2mm of B] {$K{\times}N$};
+    \node[note, below=1.2mm of B, text width=17mm] {multiplicand\\$\mathbb{F}_n$ (narrow)};
+
+    \node[lbl, right=2.5mm of B] (plus) {$+$};
+
+    \node[alublk, minimum width=13mm, minimum height=26mm, right=2.5mm of plus] (C) {$\matC$};
+    \node[hdr, above=1.2mm of C] {$M{\times}N$};
+    \node[note, below=1.2mm of C, text width=17mm] {accumulate\\$\mathbb{F}_w$ (wide)};
+
+    \draw[brace] ([yshift=9mm]A.north west) -- ([yshift=9mm]B.north east)
+      node[midway, above=3pt, note] {$2MNK$ FLOP from $MK{+}KN$ narrow elements};
+  \end{tikzpicture}
+  \caption[The unit computes one matrix multiply-accumulate over a fixed tile and keeps the\,\ldots]{The unit computes one matrix multiply-accumulate over a fixed tile
+  and keeps the accumulator in a wider format than the multiplicands, so the
+  operation count grows with the tile volume $MNK$ while the operand count
+  grows only with the three tile areas; that asymmetry is the entire source of
+  the amortisation in \cref{tab:ch9-operand-amortisation}.}
+  \label{fig:ch9-mma-tiles}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\sffamily\scriptsize, node distance=2.2mm]
+    \node[ctrlblk, minimum width=74mm] (sched) at (0,0) {warp scheduler \quad$\vert$\quad dispatch (1 warp instruction / cycle)};
+    \node[memblk, minimum width=74mm, below=2.2mm of sched] (rf) {register-file partition (16\,384 $\times$ 32-bit)};
+
+    \node[alublk, minimum width=17mm, minimum height=13mm, below left=4mm and 0mm of rf.south west, anchor=north west] (fp32) {16 $\times$ \\ binary32 \\ lane};
+    \node[alublk, minimum width=17mm, minimum height=13mm, right=1.6mm of fp32] (int) {16 $\times$ \\ integer \\ lane};
+    \node[alublk, minimum width=17mm, minimum height=13mm, right=1.6mm of int] (sfu) {special \\ function \\ unit};
+    \node[alublk, minimum width=19mm, minimum height=13mm, right=1.6mm of sfu] (tc) {\textbf{matrix} \\ \textbf{unit} \\ ($M{\times}N{\times}K$)};
+
+    \node[memblk, minimum width=74mm, below=4mm of int.south, anchor=north] (smem) {\smem{} / L1 bank array, shared by all four processing blocks};
+
+    \draw[ctrlflow] (sched) -- (rf);
+    \draw[dataflow] (rf.south) ++(-28mm,0) -- ++(0,-4mm);
+    \draw[dataflow] (rf.south) ++(28mm,0) -- ++(0,-4mm);
+    \draw[dataflow] (smem.north) ++(28mm,0) -- ++(0,4mm);
+    \draw[dataflow] ([xshift=-6mm]smem.north) -- ++(0,4mm);
+
+    \node[draw=simtgray, rounded corners=2pt, inner sep=3.2mm,
+          fit=(sched)(rf)(fp32)(tc)] (blk) {};
+    \node[hdr, above=0.8mm of blk.north west, anchor=south west] {one processing block of the \sm{}};
+  \end{tikzpicture}
+  \caption[The matrix unit is a functional unit inside a processing block, not a coprocessor: it is\,\ldots]{The matrix unit is a functional unit inside a processing block, not
+  a coprocessor: it is issued by the same warp scheduler, reads the same
+  register-file partition and is fed from the same \smem{} bank array as the
+  scalar lanes, which is why matrix and scalar work can be interleaved in one
+  instruction stream without any handover cost.}
+  \label{fig:ch9-block-placement}
+\end{figure}
+
+% ===========================================================================
+\section{Contrast with a systolic array}
+\label{sec:ch9-systolic}
+
+The obvious alternative design is the one \citet{jouppi2017tpu} describe: a
+single large two-dimensional array of multiply-accumulate cells, $256\times
+256$ of them operating on 8-bit integers, with weights loaded down the array
+and activations marching across it under a schedule fixed at compile time,
+attached to its own $24$\,MiB on-chip buffer and driven by host-issued
+instructions. \Cref{fig:ch9-systolic-vs-embedded} draws that design beside
+the embedded alternative, and \cref{tab:ch9-systolic-tradeoff} states the
+trade-off term by term.
+
+The systolic array wins on density when the problem fills it. Every cell
+does useful work every cycle, operands are forwarded cell-to-cell rather than
+re-read from a register file, and the control cost is amortised over the
+entire array. It loses on everything that follows from being large and rigid,
+and both losses have the same cause: the array is the unit of scheduling, so a
+problem that does not fill it wastes it, and an operation it cannot perform
+must be sent elsewhere at the cost of a round trip. The
+embedded matrix unit inverts both properties: its tile is small, so the
+quantisation loss is small, and it lives inside a general-purpose pipeline,
+so the address arithmetic, the transcendental in the activation function, the
+reduction in the softmax and the layout shuffle before the next tile are all
+just more instructions in the same warp's instruction stream. That is the
+trade the GPU makes here, and it is the same trade the unified shader made in
+\cref{ch:graphics-pipeline}: accept a lower peak on the one operation you
+care about most in exchange for never having to leave the machine.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\sffamily\tiny]
+    % ---- (a) systolic array ------------------------------------------------
+    \begin{scope}
+      \foreach \r in {0,...,5}{
+        \foreach \c in {0,...,5}{
+          \node[warmcell, minimum size=4.6mm] at (\c*0.47, -\r*0.47) {};
+        }
+      }
+      \node[memblk, minimum width=30mm, above=4mm of {(1.175,0)}, anchor=south] (ub) {unified buffer (on-chip, MiB-scale)};
+      \node[memblk, minimum width=12mm, left=5mm of {(-0.3,-1.175)}, anchor=east, rotate=90] (wf) {weight FIFO};
+      \foreach \c in {0,...,5}{
+        \draw[dataflow] (\c*0.47, 0.6) -- (\c*0.47, 0.28);
+      }
+      \foreach \r in {0,...,5}{
+        \draw[dataflow] (-0.62, -\r*0.47) -- (-0.3, -\r*0.47);
+      }
+      \foreach \c in {0,...,5}{
+        \draw[flow] (\c*0.47, -2.63) -- (\c*0.47, -3.0);
+      }
+      \node[memblk, minimum width=30mm, below=8mm of {(1.175,-2.35)}, anchor=north] (acc) {accumulators};
+      \node[note, below=1.5mm of acc, text width=38mm] {$6{\times}6$ drawn; $256{\times}256$ in the part measured by \citet{jouppi2017tpu}. Fixed schedule, no interleaved scalar code.};
+      \node[hdr, below=13mm of acc] {(a) systolic array};
+    \end{scope}
+    % ---- (b) embedded unit -------------------------------------------------
+    \begin{scope}[xshift=62mm]
+      \node[memblk, minimum width=34mm] (rf2) at (0.9,0.55) {register file partition};
+      \foreach \r in {0,1}{
+        \foreach \c in {0,1}{
+          \node[warmcell, minimum size=4.6mm] at (0.35+\c*0.47, -0.8-\r*0.47) {};
+        }
+      }
+      \node[note, right=2mm of {(0.82,-1.03)}, anchor=west, text width=22mm] {matrix unit: one small tile per warp instruction};
+      \node[alublk, minimum width=15mm, below left=3mm and 0mm of {(0.12,-1.5)}, anchor=north west] (lanes) {scalar lanes};
+      \node[ctrlblk, minimum width=15mm, right=2mm of lanes] (sfu2) {SFU / integer};
+      \node[memblk, minimum width=34mm, below=3mm of lanes.south west, anchor=north west] (sm2) {\smem{} bank array};
+      \draw[dataflow] (rf2.south) -- ++(0,-3mm);
+      \draw[dataflow] (sm2.north) ++(10mm,0) -- ++(0,3mm);
+      \node[note, below=1.5mm of sm2, text width=38mm] {Matrix and scalar instructions interleave freely in one warp's instruction stream.};
+      \node[hdr, below=13mm of sm2] {(b) embedded matrix unit};
+    \end{scope}
+  \end{tikzpicture}
+  \caption[A systolic array reaches higher density by owning its own memory and its own schedule, and\,\ldots]{A systolic array reaches higher density by owning its own memory
+  and its own schedule, and pays for it by being unable to run anything else;
+  the embedded matrix unit accepts a much smaller tile in exchange for sharing
+  the register file and scratchpad with a general-purpose pipeline, so
+  non-matrix work never leaves the machine.}
+  \label{fig:ch9-systolic-vs-embedded}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption[The two designs differ on where the operands come from and who decides the schedule, and\,\ldots]{The two designs differ on where the operands come from and who
+  decides the schedule, and every other difference follows from those two;
+  the embedded unit trades peak arithmetic density for the ability to be
+  wrong about the problem shape without stalling the machine.}
+  \label{tab:ch9-systolic-tradeoff}
+  \small
+  \begin{tabular}{@{}p{0.20\linewidth}p{0.36\linewidth}p{0.36\linewidth}@{}}
+    \toprule
+    Dimension & Systolic array \citep{jouppi2017tpu} & Embedded matrix unit \\
+    \midrule
+    Array size & $256 \times 256$ 8-bit multiply-accumulate cells &
+      one $M{\times}N{\times}K$ tile per warp instruction \citep{nvidia_ptx} \\
+    Operand supply & dedicated unified buffer and weight FIFO &
+      the same register file and \smem{} as the scalar pipeline \\
+    Schedule & fixed at compile time; data marches through the array &
+      issued by the ordinary warp scheduler, cycle by cycle \\
+    Irregular shapes & utilisation quantised to the array dimension; short
+      reductions leave rows idle &
+      quantised only to a small tile, so the tail loss is bounded \\
+    Interleaving & non-matrix work must be done by another processor &
+      free: address arithmetic and transcendentals are ordinary instructions \\
+    Programmability & fixed operation set reached through a driver &
+      exposed in the ISA \citep{nvidia_ptx} and in a C++ API
+      \citep{nvidia_cuda_guide} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{The arithmetic}
+\label{sec:ch9-arithmetic}
+
+The formats are where this chapter meets \bca{8.2} and \bca{8.4} directly.
+A binary floating-point format is fixed by a sign bit, an exponent field of
+$w_e$ bits and a trailing significand field of $w_m$ bits, giving precision
+$p = w_m + 1$ once the implicit leading bit is counted, and an exponent range
+\begin{equation}
+  \label{eq:ch9-expo}
+  e_{\max} = 2^{w_e - 1} - 1,
+  \qquad
+  e_{\min} = 1 - e_{\max},
+\end{equation}
+from which the largest finite magnitude, the smallest positive normal
+magnitude and the unit roundoff under round-to-nearest follow immediately:
+\begin{equation}
+  \label{eq:ch9-derived}
+  x_{\max} = \bigl(2 - 2^{1-p}\bigr)\,2^{e_{\max}},
+  \qquad
+  x_{\min}^{\text{norm}} = 2^{e_{\min}},
+  \qquad
+  u = 2^{-p}.
+\end{equation}
+\Cref{fig:ch9-bitfields} draws the field widths of the six formats that
+matter here and \cref{tab:ch9-formats} evaluates
+\cref{eq:ch9-expo,eq:ch9-derived} for each. The pattern is that the choices
+are not on a single quality axis. Binary16 \citep{ieee754-2019} and bfloat16
+\citep{kalamkar2019bfloat16} occupy the same sixteen bits and spend them
+differently: bfloat16 keeps the eight-bit exponent of binary32, so it covers
+the same dynamic range and can be converted to and from binary32 by
+truncation, and pays with three fewer significand bits, an eightfold larger
+unit roundoff. The nineteen-bit format used for single-precision inputs
+\citep{nvidia_ampere_whitepaper,choquette2021a100} makes the opposite
+selection, keeping the binary32 exponent \emph{and} the binary16 significand,
+so it is a drop-in replacement for binary32 inputs whose only loss is
+precision. The two eight-bit formats \citep{micikevicius2022fp8} then
+parameterise the same trade at the extreme: E4M3 spends a bit on precision
+and E5M2 spends it on range, and the pair exists precisely because forward
+activations and backward gradients have different dynamic-range requirements.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\sffamily\tiny]
+    \foreach \fmt/\we/\wm/\y in {%
+        {binary32}/8/23/0,
+        {TF32 (19-bit)}/8/10/-9,
+        {bfloat16}/8/7/-18,
+        {binary16}/5/10/-27,
+        {FP8 E5M2}/5/2/-36,
+        {FP8 E4M3}/4/3/-45}{
+      \node[note, anchor=east] at (-2mm, \y mm) {\fmt};
+      \node[inactivecell, anchor=west, inner sep=0pt,
+            minimum width=3.4mm, minimum height=5.4mm] at (0mm, \y mm) {s};
+      \pgfmathsetmacro{\wex}{3.4*\we}
+      \pgfmathsetmacro{\xmm}{3.4+3.4*\we}
+      \pgfmathsetmacro{\wmx}{3.4*\wm}
+      \node[memcell, anchor=west, inner sep=0pt,
+            minimum width=\wex mm, minimum height=5.4mm] at (3.4mm, \y mm) {\we};
+      \node[warmcell, anchor=west, inner sep=0pt,
+            minimum width=\wmx mm, minimum height=5.4mm] at (\xmm mm, \y mm) {\wm};
+    }
+    \node[note, anchor=north west, text width=100mm] at (-2mm, -52mm)
+      {Grey: sign bit. Blue: exponent field. Orange: trailing significand
+       field. Numbers inside a field are its width in bits; every field is
+       drawn to scale.};
+  \end{tikzpicture}
+  \caption[The narrow formats are not a single quality ladder: bfloat16 and binary16 spend the same\,\ldots]{The narrow formats are not a single quality ladder: bfloat16 and
+  binary16 spend the same sixteen bits on range and on precision
+  respectively, the nineteen-bit format keeps binary32's exponent alongside
+  binary16's significand so that it can substitute for binary32 inputs
+  without rescaling, and the two eight-bit formats repeat the same choice at
+  the extreme.}
+  \label{fig:ch9-bitfields}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption[Every column but the first four is derived from \cref{eq:ch9-expo,eq:ch9-derived}, so the\,\ldots]{Every column but the first four is derived from
+  \cref{eq:ch9-expo,eq:ch9-derived}, so the table is an evaluation of the
+  format definitions rather than a measurement; the unit roundoff spans six
+  orders of magnitude across the six formats, which is why the accumulator
+  format, not the multiplicand format, governs the error of a long
+  reduction.}
+  \label{tab:ch9-formats}
+  \small
+  \begin{threeparttable}
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    Format & bits & $w_e$ & $w_m$ & $p$ & $x_{\max}$ &
+      $x_{\min}^{\text{norm}}$ & $u = 2^{-p}$ \\
+    \midrule
+    binary32 \citep{ieee754-2019}      & 32 & 8 & 23 & 24 & $3.40\times10^{38}$ & $1.18\times10^{-38}$ & $5.96\times10^{-8}$ \\
+    TF32 \citep{nvidia_ampere_whitepaper} & 19 & 8 & 10 & 11 & $3.40\times10^{38}$ & $1.18\times10^{-38}$ & $4.88\times10^{-4}$ \\
+    bfloat16 \citep{kalamkar2019bfloat16} & 16 & 8 &  7 &  8 & $3.39\times10^{38}$ & $1.18\times10^{-38}$ & $3.91\times10^{-3}$ \\
+    binary16 \citep{ieee754-2019}      & 16 & 5 & 10 & 11 & $6.55\times10^{4}$  & $6.10\times10^{-5}$  & $4.88\times10^{-4}$ \\
+    E5M2 \citep{micikevicius2022fp8}   &  8 & 5 &  2 &  3 & $5.73\times10^{4}$  & $6.10\times10^{-5}$  & $1.25\times10^{-1}$ \\
+    E4M3 \citep{micikevicius2022fp8}   &  8 & 4 &  3 &  4 & $4.48\times10^{2}$\tnote{a} & $1.56\times10^{-2}$ & $6.25\times10^{-2}$ \\
+    \bottomrule
+  \end{tabular}
+  \begin{tablenotes}[flushleft]\footnotesize
+    \item[a] E4M3 departs from the IEEE special-value encoding: it has no
+      infinities, so the all-ones exponent field encodes finite values and
+      $e_{\max} = 8$ rather than $7$. The only reserved pattern is the
+      all-ones significand, so
+      $x_{\max} = (2 - 2^{-2})\,2^{8} = 448$ rather than the
+      $(2 - 2^{-3})\,2^{8} = 480$ that \cref{eq:ch9-derived} would give
+      \citep{micikevicius2022fp8}.
+  \end{tablenotes}
+  \end{threeparttable}
+\end{table}
+
+\subsection{Why mixed precision works}
+\label{sec:ch9-error}
+
+The reason a narrow multiplicand is tolerable is that it is the accumulation,
+not the multiplication, whose error compounds. Following the rounding model
+of \bca{8.4.2} and \bca{8.4.3}, write each rounded operation as an exact
+operation times a relative perturbation. Let the products be formed with
+unit roundoff $u_n$ and the running sum with unit roundoff $u_w$. Then the
+computed dot product $\hat{s}$ of length $K$ satisfies
+\begin{equation}
+  \label{eq:ch9-expansion}
+  \hat{s} = \sum_{k=1}^{K} a_k b_k \,(1 + \delta_k)
+            \prod_{j=k}^{K} (1 + \varepsilon_j),
+  \qquad
+  |\delta_k| \le u_n, \quad |\varepsilon_j| \le u_w, \quad \varepsilon_1 = 0,
+\end{equation}
+because the $k$th product participates in every subsequent addition.
+Expanding the products and discarding second-order terms gives the worst-case
+bound
+\begin{equation}
+  \label{eq:ch9-bound}
+  |\hat{s} - s| \;\le\;
+  \bigl(u_n + (K-1)\,u_w\bigr) \sum_{k=1}^{K} |a_k b_k| \;+\; O(u^2).
+\end{equation}
+The multiplicand roundoff $u_n$ enters once and does not grow with $K$; the
+accumulator roundoff $u_w$ enters $K-1$ times. So the input format may be
+narrow provided the accumulator is not, and the accumulation term only
+overtakes the multiplication term when
+\begin{equation}
+  \label{eq:ch9-crossover}
+  (K-1)\,u_w \ge u_n
+  \quad\Longleftrightarrow\quad
+  K \ge 1 + \frac{u_n}{u_w}.
+\end{equation}
+For binary16 multiplicands and binary32 accumulation this crossover is at
+$K \ge 1 + 2^{-11}/2^{-24} = 1 + 2^{13} = 8193$, and for bfloat16
+multiplicands it is at $K \ge 1 + 2^{16} = 65537$. In other words, over
+every reduction depth that occurs in practice, the error of a mixed-precision
+dot product is set almost entirely by the one-time rounding of the inputs and
+is essentially independent of $K$. \Cref{fig:ch9-errorbound} plots
+\cref{eq:ch9-bound} for the relevant format pairs. The bound is a
+worst case that assumes every rounding error has the same sign; if the
+$\delta_k$ and $\varepsilon_j$ are modelled as independent and mean-zero, as
+\bca{8.4.3} discusses, the accumulated term grows like $\sqrt{K}\,u_w$
+instead of $K u_w$, which is the lowest curve in the figure.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      simtaxis,
+      xmode=log, ymode=log, log basis x=2,
+      xlabel={Reduction depth $K$},
+      ylabel={Relative error bound},
+      xmin=1, xmax=65536, ymin=1e-8, ymax=1e2,
+      xtick={1,4,16,64,256,1024,4096,16384,65536},
+      legend pos=north west, legend cell align=left,
+      ]
+      \addplot[simtred, thick] coordinates {
+        (1,4.883e-4) (2,9.766e-4) (4,1.953e-3) (8,3.906e-3) (16,7.813e-3)
+        (32,1.563e-2) (64,3.125e-2) (128,6.250e-2) (256,1.250e-1)
+        (512,2.500e-1) (1024,5.000e-1) (2048,1.000e0) (4096,2.000e0)
+        (8192,4.000e0) (16384,8.000e0) (32768,1.600e1) (65536,3.200e1)};
+      \addlegendentry{binary16 multiply \emph{and} accumulate: $Ku_n$}
+      \addplot[simtorange, thick] coordinates {
+        (1,3.906e-3) (2,3.906e-3) (4,3.906e-3) (8,3.907e-3) (16,3.907e-3)
+        (32,3.908e-3) (64,3.910e-3) (128,3.914e-3) (256,3.922e-3)
+        (512,3.937e-3) (1024,3.967e-3) (2048,4.028e-3) (4096,4.150e-3)
+        (8192,4.395e-3) (16384,4.883e-3) (32768,5.859e-3) (65536,7.813e-3)};
+      \addlegendentry{bfloat16 in, binary32 accumulate}
+      \addplot[simtgreen, thick] coordinates {
+        (1,4.883e-4) (2,4.883e-4) (4,4.885e-4) (8,4.887e-4) (16,4.892e-4)
+        (32,4.901e-4) (64,4.920e-4) (128,4.959e-4) (256,5.035e-4)
+        (512,5.188e-4) (1024,5.493e-4) (2048,6.103e-4) (4096,7.324e-4)
+        (8192,9.765e-4) (16384,1.465e-3) (32768,2.441e-3) (65536,4.395e-3)};
+      \addlegendentry{binary16 in, binary32 accumulate}
+      \addplot[simtblue, thick] coordinates {
+        (1,5.960e-8) (2,1.192e-7) (4,2.384e-7) (8,4.768e-7) (16,9.537e-7)
+        (32,1.907e-6) (64,3.815e-6) (128,7.629e-6) (256,1.526e-5)
+        (512,3.052e-5) (1024,6.104e-5) (2048,1.221e-4) (4096,2.441e-4)
+        (8192,4.883e-4) (16384,9.766e-4) (32768,1.953e-3) (65536,3.906e-3)};
+      \addlegendentry{binary32 throughout: $Ku_w$}
+      \addplot[simtgray, thick, dashed] coordinates {
+        (1,5.960e-8) (2,8.430e-8) (4,1.192e-7) (8,1.686e-7) (16,2.384e-7)
+        (32,3.372e-7) (64,4.768e-7) (128,6.743e-7) (256,9.537e-7)
+        (512,1.349e-6) (1024,1.907e-6) (2048,2.697e-6) (4096,3.815e-6)
+        (8192,5.394e-6) (16384,7.629e-6) (32768,1.079e-5) (65536,1.526e-5)};
+      \addlegendentry{statistical, binary32: $\sqrt{K}u_w$}
+    \end{axis}
+  \end{tikzpicture}
+  \caption[Evaluating \cref{eq:ch9-bound} shows that a wide accumulator makes the error of a\,\ldots]{Evaluating \cref{eq:ch9-bound} shows that a wide accumulator makes
+  the error of a narrow-input dot product almost flat in $K$: the binary16
+  curve grows linearly and is unusable beyond a few hundred terms, whereas
+  binary16 inputs with binary32 accumulation stay within a factor of two of
+  their $K = 1$ value until $K$ passes the derived crossover of $8193$ from
+  \cref{eq:ch9-crossover}. All curves are derived, not measured.}
+  \label{fig:ch9-errorbound}
+\end{figure}
+
+Range, not precision, is the binding constraint in training, and this is what
+loss scaling addresses \citep{micikevicius2018mixed}.
+\Cref{fig:ch9-range} plots the normal exponent range of each format on a
+logarithmic axis and makes the asymmetry visible: bfloat16 spends its sixteen
+bits so as to keep the entire binary32 range, while binary16 covers thirty
+binades out of two hundred and fifty-four. Backward-pass gradients
+in binary16 frequently fall below $x_{\min}^{\text{norm}} = 2^{-14}$ from
+\cref{tab:ch9-formats}, where they become subnormal and lose significand bits,
+or below $2^{-24}$, where they flush to zero outright. Multiplying the loss
+by a constant $S = 2^{s}$ before the backward pass shifts every gradient up
+by $s$ binades, into the normal range; dividing the gradients by $S$ before
+the weight update restores the true values. Because $S$ is a power of two,
+the scaling and unscaling are exact, so the transformation costs no accuracy
+at all --- it merely relocates the distribution into the part of the format
+that has any. This is the clearest example in the paper of an architectural
+constraint, the eight-bit-wide exponent field that bfloat16 chose to keep,
+being paid for in the numerical method instead.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[x=0.46mm, y=-6.4mm, font=\sffamily\tiny]
+    \draw[flow] (-46, -1.0) -- (-6, -1.0)
+      node[midway, above=1pt, note]
+      {loss scaling: $\times 2^{s}$ relocates the gradient distribution};
+    \foreach \name/\emin/\w/\r/\st in {%
+        {binary32}/-126/116.84/1/memcell,
+        {TF32 (19-bit)}/-126/116.84/2/memcell,
+        {bfloat16}/-126/116.84/3/memcell,
+        {binary16}/-14/13.8/4/hotcell,
+        {FP8 E5M2}/-14/13.8/5/hotcell,
+        {FP8 E4M3}/-6/6.9/6/hotcell}{
+      \node[note, anchor=east] at (-132, \r) {\name};
+      \node[\st, anchor=west, inner sep=0pt, minimum width=\w mm,
+            minimum height=4.4mm] at (\emin, \r) {};
+    }
+    \draw[ctrlflow, dashed] (-14, 0.45) -- (-14, 6.6);
+    \draw[ctrlflow, dashed] (-24, 0.45) -- (-24, 6.6);
+    \draw[timeaxis] (-134, 7.0) -- (136, 7.0);
+    \foreach \e in {-126,-100,-75,-50,-25,0,25,50,75,100,128}{
+      \draw[draw=simtgray] (\e, 6.9) -- (\e, 7.0);
+      \node[note, anchor=north] at (\e, 7.1) {$2^{\e}$};
+    }
+    \node[note, anchor=north west, align=left, text width=120mm] at (-134, 7.9)
+      {Bars span $x_{\min}^{\text{norm}}$ to $x_{\max}$. Dashed lines mark
+       $2^{-14}$, the smallest binary16 normal, and $2^{-24}$, below which
+       binary16 flushes to zero. Blue: exponent range equal to binary32's.
+       Red: exponent range narrow enough to require rescaling.};
+  \end{tikzpicture}
+  \caption[Evaluating $x_{\min}^{\text{norm}}$ and $x_{\max}$ from \cref{eq:ch9-derived} shows that\,\ldots]{Evaluating $x_{\min}^{\text{norm}}$ and $x_{\max}$ from
+  \cref{eq:ch9-derived} shows that the narrow formats divide into two
+  populations: those that retain binary32's eight-bit exponent lose only
+  precision and can substitute for it directly, whereas those that shorten the
+  exponent lose two orders of magnitude of headroom at each end and therefore
+  require the gradient distribution to be relocated before it can be
+  represented at all.}
+  \label{fig:ch9-range}
+\end{figure}
+
+One caveat belongs here rather than in a footnote. The bound in
+\cref{eq:ch9-bound} assumes a specific accumulation order and a specific
+rounding mode, and the vendor documentation specifies neither for the interior
+of the unit. Microbenchmarking finds that the accumulation is performed in a
+tree rather than serially, that intermediate products are held wider than the
+declared accumulator format for some shapes, and that the effective rounding
+behaviour differs between shapes and between generations
+\citep{sun2023dissectingtensorcore}. The practical consequence is that
+results are not bitwise reproducible across tile shapes or architectures,
+which is a property of a measured chip rather than an architectural
+guarantee; the consequence for this chapter is that
+\cref{eq:ch9-bound} should be read as an upper bound on a family of possible
+implementations, not as a model of one.
+
+% ===========================================================================
+\section{The programming interface}
+\label{sec:ch9-interface}
+
+The unit is exposed at two levels. The higher one is a warp-level C++ API
+\citep{nvidia_cuda_guide} in which the distributed operands are named as
+opaque \code{fragment} objects and the four operations are fill, load,
+multiply-accumulate and store; \cref{lst:ch9-wmma} is the whole vocabulary.
+The word \emph{sync} in each name is the important part: every call is a
+warp-wide collective, and calling one with a partially active mask is
+undefined. That single fact tells the reader that the API is not a thread
+abstraction wearing a warp costume --- it is the first place in CUDA where the
+warp is the unit of the source language, exactly as
+\citet{markidis2018tensorcore} found when they first characterised the
+interface.
+
+\begin{lstlisting}[caption={The warp-level matrix API in full. The
+\code{fragment} type carries the tile shape and the operand role in its
+template parameters, and every operation is a warp-wide collective, so this
+is the first CUDA construct whose semantics are defined on the warp rather
+than on the thread \citep{nvidia_cuda_guide,markidis2018tensorcore}. Indexing
+is schematic; the complete kernel is in \cref{app:listings}.},
+label={lst:ch9-wmma}]
+#include <mma.h>
+using namespace nvcuda::wmma;
+
+__global__ void gemm_tile(const half *A, const half *B, float *C, int N)
+{
+  // One warp owns one 16x16 output tile. Shape is part of the type.
+  fragment<matrix_a,    16,16,16, half,  row_major> a_frag;
+  fragment<matrix_b,    16,16,16, half,  col_major> b_frag;
+  fragment<accumulator, 16,16,16, float>            c_frag;
+
+  fill_fragment(c_frag, 0.0f);          // accumulator lives in registers
+
+  const int row = blockIdx.y * 16;
+  const int col = blockIdx.x * 16;
+
+  for (int k = 0; k < N; k += 16) {     // reduction over K, 16 at a time
+    load_matrix_sync(a_frag, A + row * N + k, N);   // stride = leading dim
+    load_matrix_sync(b_frag, B + col * N + k, N);
+    mma_sync(c_frag, a_frag, b_frag, c_frag);       // D = A*B + C, in place
+  }
+  store_matrix_sync(C + row * N + col, c_frag, N, mem_row_major);
+}
+\end{lstlisting}
+
+The lower level is the machine instruction \citep{nvidia_ptx}, shown in
+\cref{lst:ch9-mma-ptx}. Its name encodes the contract completely. The
+\code{m16n8k16} field gives the tile shape, and only a fixed set of shapes
+exists per multiplicand format. The \code{row.col} field fixes the storage
+order of $\matA$ and $\matB$, because the unit does not transpose. The
+trailing type list gives the formats of $\matD$, $\matA$, $\matB$ and $\matC$
+in that order, which is how a single mnemonic covers both same-precision and
+mixed-precision accumulation. The four brace-delimited register lists are the
+distributed operands, and their lengths are not arbitrary: they follow from
+the tile size and the warp width by division, as
+\cref{tab:ch9-fragment-counts} works out.
+
+\begin{lstlisting}[caption={The machine instruction states the contract in its
+name: tile shape, operand storage order, and the four operand formats in the
+order $\matD$, $\matA$, $\matB$, $\matC$. The helper \code{ldmatrix} exists
+because the required register distribution does not match any single
+\smem{} access pattern, so a plain load would serialise on bank conflicts
+\citep{nvidia_ptx}.},
+label={lst:ch9-mma-ptx}]
+// D = A*B + C over a 16x8x16 tile: binary16 in, binary32 accumulate.
+// Shape .m16n8k16 | layouts .row.col | types .f32.f16.f16.f32
+mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+    { %f0, %f1, %f2, %f3 },          // D : 4 x .f32  per lane
+    { %r0, %r1, %r2, %r3 },          // A : 4 x .b32  = 8 halves per lane
+    { %r4, %r5 },                    // B : 2 x .b32  = 4 halves per lane
+    { %f0, %f1, %f2, %f3 };          // C : 4 x .f32  per lane, in place
+
+// Warp-collective shared-memory load that produces exactly the
+// distribution the instruction above requires, transposing on the fly.
+ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16
+    { %r0, %r1, %r2, %r3 }, [ %rs_tile ];
+\end{lstlisting}
+
+\begin{table}[htbp]
+  \centering
+  \caption[The per-lane operand counts are not conventions to be looked up but consequences of\,\ldots]{The per-lane operand counts are not conventions to be looked up but
+  consequences of dividing the tile area by the warp width $W = 32$ and then
+  packing narrow values into 32-bit registers; a lane holds a fixed handful of
+  elements of each operand and never a full row or column.}
+  \label{tab:ch9-fragment-counts}
+  \small
+  \begin{tabular}{@{}llrrrrrr@{}}
+    \toprule
+    & & \multicolumn{2}{c}{$\matA$ per lane} & \multicolumn{2}{c}{$\matB$ per lane}
+      & \multicolumn{2}{c}{$\matC,\matD$ per lane} \\
+    \cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+    Shape & Format & elem. & regs & elem. & regs & elem. & regs \\
+    \midrule
+    \code{m16n8k8}   & binary16 &  4 & 2 & 2 & 1 & 4 & 4 \\
+    \code{m16n8k16}  & binary16 &  8 & 4 & 4 & 2 & 4 & 4 \\
+    \code{16x16x16}  & binary16 &  8 & 4 & 8 & 4 & 8 & 8 \\
+    \code{m16n8k8}   & TF32     &  4 & 4 & 2 & 2 & 4 & 4 \\
+    \code{m16n8k32}  & FP8 E4M3 & 16 & 4 & 8 & 2 & 4 & 4 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\Cref{fig:ch9-fragment-map} draws the mapping itself for the accumulator of
+the $16\times 8\times 8$ shape. The count is forced: the tile holds
+$16 \cdot 8 = 128$ single-precision elements, the warp has $32$ lanes, so each
+lane holds $128/32 = 4$ elements in four registers. The particular assignment
+is not forced by the count but it is fixed by the architecture, and that is
+the point worth stating plainly: the fragment layout is an \emph{architectural
+contract}, a published statement about which register of which lane holds
+which matrix element. A kernel that computes an operand in registers and
+hands it to the instruction must reproduce this layout exactly.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[x=10mm, y=-4.9mm, font=\sffamily\tiny]
+    \foreach \c in {0,...,7}{ \node[hdr] at (\c, -1.1) {col \c}; }
+    \foreach \r in {0,...,15}{ \node[note, anchor=east] at (-0.56, \r) {row \r}; }
+    \foreach \r in {0,...,7}{
+      \foreach \c in {0,...,7}{
+        \pgfmathtruncatemacro{\lane}{4*\r + \c/2}
+        \pgfmathtruncatemacro{\ei}{mod(\c,2)}
+        \node[warmcell, inner sep=0pt, minimum width=9.6mm,
+              minimum height=4.7mm] at (\c, \r) {T\lane\,c\ei};
+      }
+    }
+    \foreach \r in {8,...,15}{
+      \foreach \c in {0,...,7}{
+        \pgfmathtruncatemacro{\lane}{4*(\r-8) + \c/2}
+        \pgfmathtruncatemacro{\ei}{2 + mod(\c,2)}
+        \node[cell, inner sep=0pt, minimum width=9.6mm,
+              minimum height=4.7mm] at (\c, \r) {T\lane\,c\ei};
+      }
+    }
+    \node[note, anchor=north west, text width=88mm] at (-0.56, 16.4)
+      {Lane $i$ holds $c_0,c_1$ at row $\lfloor i/4 \rfloor$ (orange) and
+       $c_2,c_3$ eight rows lower (grey), at columns
+       $2(i \bmod 4)$ and $2(i \bmod 4) + 1$.};
+  \end{tikzpicture}
+  \caption[The accumulator of a $16\times 8$ tile is spread over the whole warp at four elements per\,\ldots]{The accumulator of a $16\times 8$ tile is spread over the whole
+  warp at four elements per lane, so no lane holds a full row or column and no
+  lane can be inactive; the assignment is published rather than incidental,
+  which makes the fragment layout an architectural contract that hand-written
+  operand code must reproduce exactly.}
+  \label{fig:ch9-fragment-map}
+\end{figure}
+
+The layout also explains the existence of a dedicated load instruction. The
+distribution in \cref{fig:ch9-fragment-map} interleaves rows and columns in a
+pattern that no single strided \smem{} access can produce: a lane needs two
+adjacent elements of one row, and the sixteen lanes that need distinct rows
+need addresses separated by the leading dimension. By the bank analysis of
+\cref{ch:memory}, a leading dimension that is a multiple of the bank count
+puts all of those addresses in the same bank, and the load serialises
+thirty-two ways. The \code{ldmatrix} instruction of
+\cref{lst:ch9-mma-ptx} exists to defeat exactly this: it is a warp-collective
+load that reads a small matrix out of \smem{} and delivers it already in the
+required distribution, optionally transposed, so the programmer neither pads
+the tile nor pays the conflict.
+
+% ===========================================================================
+\section{Feeding the unit becomes the problem}
+\label{sec:ch9-feeding}
+
+Once the arithmetic is amortised by a factor of $128$ per instruction, the
+arithmetic stops being the constraint and operand supply becomes it. This is
+the Roofline argument of \citet{williams2009roofline} applied to the machine's
+own internals: raising $\peakflops$ without raising the rate at which \smem{}
+and the register file can deliver tiles simply moves $\ridge$ to the right,
+and a kernel that was compute-bound on the scalar pipeline becomes
+supply-bound on the matrix one. Three mechanisms answer this, and they
+arrived in that order.
+
+The first is the asynchronous copy \citep{nvidia_cuda_guide}: an instruction
+that starts a global-to-\smem{} transfer and returns immediately, with a
+separate wait that blocks only when the data is actually needed. It converts
+the copy from a load-then-store round trip through registers into a
+fire-and-forget transfer, which frees the registers it used to occupy and lets
+the compiler software-pipeline the loop. \Cref{fig:ch9-pipeline} draws the
+resulting schedule: with three \smem{} buffers in flight, the copy for tile
+$k+2$ overlaps the register load for tile $k+1$ and the matrix instructions
+for tile $k$, so the only exposed latency is the first fill.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[x=18mm, y=-9mm, font=\sffamily\tiny]
+    \node[note, anchor=east, align=right] at (-0.58, 0) {stage 1:\\ global $\to$ \smem{}};
+    \node[note, anchor=east, align=right] at (-0.58, 1) {stage 2:\\ \code{ldmatrix}};
+    \node[note, anchor=east, align=right] at (-0.58, 2) {stage 3:\\ \code{mma}};
+    \foreach \i/\x in {0/0, 1/1, 2/2, 3/3, 4/4}{
+      \node[memblk, minimum width=15mm, minimum height=6.5mm] at (\x, 0) {tile $k{+}\i$};
+    }
+    \foreach \i/\x in {0/1, 1/2, 2/3, 3/4}{
+      \node[memblk, minimum width=15mm, minimum height=6.5mm] at (\x, 1) {tile $k{+}\i$};
+    }
+    \foreach \i/\x in {0/2, 1/3, 2/4}{
+      \node[alublk, minimum width=15mm, minimum height=6.5mm] at (\x, 2) {tile $k{+}\i$};
+    }
+    \node[idleblk, minimum width=15mm, minimum height=6.5mm] at (0, 1) {idle};
+    \node[idleblk, minimum width=15mm, minimum height=6.5mm] at (0, 2) {idle};
+    \node[idleblk, minimum width=15mm, minimum height=6.5mm] at (1, 2) {idle};
+    \draw[timeaxis] (-0.5, 3.0) -- (4.55, 3.0)
+      node[midway, below=1.2mm, note] {time (one column $=$ one main-loop stage)};
+    \draw[brace] (-0.46, -0.75) -- (1.46, -0.75)
+      node[midway, above=3pt, note] {prologue: exposed latency};
+  \end{tikzpicture}
+  \caption[Software pipelining with three \smem{} buffers hides the copy latency behind the matrix\,\ldots]{Software pipelining with three \smem{} buffers hides the copy
+  latency behind the matrix instructions of two earlier tiles, so after the
+  prologue the matrix unit issues every stage; the exposed cost of the whole
+  reduction is the depth of the pipeline, not the latency of each copy.}
+  \label{fig:ch9-pipeline}
+\end{figure}
+
+The second and third belong to the Hopper generation and are documented
+architecture rather than anything we measured, because the measurements in
+\cref{ch:sgemm} were taken on an earlier consumer-class part; everything in
+the remainder of this section is literature. A dedicated
+address-generating copy engine --- the Tensor Memory Accelerator --- performs
+bulk asynchronous transfers of multi-dimensional tiles described by a
+descriptor built once on the host, so that a single thread issues a copy whose
+addresses, bounds and strides are computed in hardware rather than by warps
+doing integer arithmetic \citep{nvidia_hopper_whitepaper,choquette2023hopper}.
+The saving is not bandwidth but instruction slots and registers: the address
+computation that previously consumed a significant fraction of the integer
+pipeline disappears from the instruction stream, which microbenchmarking
+confirms and quantifies \citep{luo2024hopperbench,luo2025hopperdissect}.
+Alongside it, a warp-group matrix instruction takes its multiplicand operands
+directly from \smem{} rather than from registers, so operands need never be
+staged into the register file at all
+\citep{choquette2023hopper,luo2025hopperdissect}.
+\Cref{fig:ch9-tma} draws both paths together.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[font=\sffamily\scriptsize]
+    \node[memblk, minimum width=30mm, minimum height=12mm] (gmem) at (0mm, 0mm)
+      {global memory \\ (tiled tensor)};
+    \node[ctrlblk, minimum width=30mm, minimum height=12mm] (desc) at (36mm, 0mm)
+      {tensor-map \\ descriptor};
+    \node[memblk, minimum width=30mm, minimum height=12mm] (tma) at (72mm, 0mm)
+      {bulk copy \\ engine};
+    \node[memblk, minimum width=30mm, minimum height=12mm] (smem) at (108mm, 0mm)
+      {\smem{} \\ multi-buffer};
+    \node[idleblk, minimum width=34mm, minimum height=12mm] (old) at (36mm, -24mm)
+      {register staging \\ of $\matA$, $\matB$};
+    \node[alublk, minimum width=30mm, minimum height=12mm] (mma) at (108mm, -24mm)
+      {warp-group \\ matrix unit};
+    \node[memblk, minimum width=30mm, minimum height=12mm] (rf) at (108mm, -44mm)
+      {register file \\ (accumulator only)};
+
+    \draw[dataflow] (gmem) -- (desc);
+    \draw[ctrlflow] (desc) -- (tma) node[midway, above, note] {addresses};
+    \draw[dataflow] (tma) -- (smem);
+    \draw[dataflow] (smem) -- (mma)
+      node[midway, right=1.5mm, note, align=left] {operands read\\ from \smem{}};
+    \draw[dataflow] (mma) -- (rf) node[midway, right=1.5mm, note] {accumulate};
+    \draw[flow, draw=simtgray!55, dashed] (smem.west) -- (old.east);
+    \draw[flow, draw=simtgray!55, dashed] (old.east) ++(0,-4mm) -- ++(30mm,0)
+      -- ([yshift=-4mm]mma.west);
+    \node[note, below=2mm of old, text width=40mm]
+      {the pre-Hopper operand path, now bypassed};
+  \end{tikzpicture}
+  \caption[In the Hopper generation the operand path bypasses the register file entirely: a\,\ldots]{In the Hopper generation the operand path bypasses the register
+  file entirely: a descriptor-driven copy engine moves tiles into \smem{}
+  without warps computing addresses, and the warp-group matrix instruction
+  reads its multiplicands from \smem{}, leaving the register file responsible
+  only for the accumulator
+  \citep{choquette2023hopper,nvidia_hopper_whitepaper}. This figure is drawn
+  from the literature; we measured none of it.}
+  \label{fig:ch9-tma}
+\end{figure}
+
+% ===========================================================================
+\section{The efficiency argument and its cost}
+\label{sec:ch9-efficiency}
+
+\bca{10.10} decomposes the power of a processor into a dynamic component
+proportional to switched capacitance and to the square of the supply voltage,
+and a static component that leaks whether or not work is being done, and
+\bca{10.10.5} recommends comparing designs by energy-delay-squared, $ED^2$,
+because that metric is insensitive to the voltage-frequency trade a designer
+can make at will and therefore isolates genuine microarchitectural
+improvement. The matrix unit's case is made entirely in the dynamic term, and
+it is made twice. Per floating-point operation, the number of instruction
+fetch, decode and schedule events falls by the issue factor of
+\cref{tab:ch9-operand-amortisation} --- $128$ for the $16\times 16\times 16$
+shape --- and the number of register-file accesses falls by the operand
+factor, $24$ for the same shape. Neither of these is a faster multiplier;
+both are the removal of overhead that a scalar instruction cannot avoid
+paying. Since the multipliers themselves are narrow, and the energy of a
+multiply array grows roughly with the square of the operand width, the
+arithmetic energy falls as well. The composite effect is a large reduction in
+energy per operation at essentially unchanged delay, which is exactly the
+region of the $ED^2$ space that \bca{10.10.5} identifies as real progress
+rather than as a frequency choice.
+
+\Cref{tab:ch9-peaks} collects the published peak rates. The table needs a
+warning attached to it. The columns are not commensurable: a
+floating-point operation in binary16 with a binary32 accumulator is not the
+same quantity of computation as one in binary32, because it carries eleven
+significand bits of information rather than twenty-four, so a ratio taken
+across two columns measures a change of unit as much as a change of
+throughput. The ratio in the final column is derived from the two quoted
+columns beside it and is included only to show how the \emph{advertised}
+distance between the scalar and matrix pipelines has grown; it is not a
+speed-up any real kernel can be expected to see, both because it compares
+different arithmetic and because, as \cref{sec:ch9-feeding} argued, operand
+supply binds first. Sparsity-enabled rates, which double several of these
+figures, are excluded throughout.
+
+\begin{table}[htbp]
+  \centering
+  \caption[Published dense peak rates, quoted not measured, in \tflops{}]{Published dense peak rates, quoted not measured, in \tflops{}. The
+  ratio in the last column is derived from the two columns beside it, and it
+  is a ratio between \emph{different arithmetic}: a binary16 operation is not
+  a binary32 operation, so this column records how far the advertised
+  distance between the two pipelines has grown rather than an achievable
+  speed-up.}
+  \label{tab:ch9-peaks}
+  \small
+  \begin{threeparttable}
+  \begin{tabular}{@{}llrrrrr@{}}
+    \toprule
+    Arch. & Part & binary32 & TF32 & binary16 & FP8 & ratio\tnote{a} \\
+    \midrule
+    Volta   & V100 SXM2 & $15.7$ & --      & $125$   & --      & $8.0$  \\
+    Turing  & T4        & $8.1$  & --      & $65$    & --      & $8.0$  \\
+    Ampere  & A100 SXM4 & $19.5$ & $156$   & $312$   & --      & $16.0$ \\
+    Hopper  & H100 SXM5 & $66.9$ & $494.5$ & $989.4$ & $1978.9$ & $14.8$ \\
+    \bottomrule
+  \end{tabular}
+  \begin{tablenotes}[flushleft]\footnotesize
+    \item[a] binary16 matrix rate divided by binary32 scalar rate, derived
+      from the two columns quoted. Sources: Volta
+      \citep{nvidia_volta_whitepaper,choquette2018volta}; Turing
+      \citep{nvidia_turing_whitepaper}; Ampere
+      \citep{nvidia_ampere_whitepaper,choquette2021a100}; Hopper
+      \citep{nvidia_hopper_whitepaper,choquette2023hopper}. Rates achievable
+      only with structured sparsity are excluded.
+  \end{tablenotes}
+  \end{threeparttable}
+\end{table}
+
+The cost side is \cref{tab:ch9-costs}, and it should be read as seriously as
+the throughput table. The unit computes one operation. On a sparse solve, a
+stencil, a graph traversal, a sort or a reduction it is dark silicon in the
+sense of \citet{esmaeilzadeh2011dark}: area and leakage spent for no
+throughput. And it re-establishes, inside the multiprocessor, precisely the kind of
+fixed-function specialisation whose removal is the story of
+\cref{ch:graphics-pipeline}: the unified shader replaced dedicated vertex and
+pixel units with one programmable core because fixed units idle whenever the
+workload mix moves, and a matrix unit idles for exactly the same reason. Both
+\citet{dally2021gpuevolution} and \citet{keckler2011gpufuture} argue that this
+is nonetheless the correct direction, because the energy cost of instruction
+supply and data movement in a general-purpose pipeline has become the dominant
+term and specialisation is the only remaining lever against it. The honest
+statement of the position is that the industry has re-specialised
+deliberately, having first established a programmable substrate to
+re-specialise \emph{within}.
+
+\begin{table}[htbp]
+  \centering
+  \caption[Each cost is the direct consequence of the mechanism beside it, so none of them can be\,\ldots]{Each cost is the direct consequence of the mechanism beside it, so
+  none of them can be engineered away without giving back the amortisation of
+  \cref{tab:ch9-operand-amortisation}; the last row is the reason this chapter
+  is titled as it is.}
+  \label{tab:ch9-costs}
+  \small
+  \begin{tabular}{@{}p{0.24\linewidth}p{0.34\linewidth}p{0.34\linewidth}@{}}
+    \toprule
+    Cost & Mechanism that causes it & Consequence for the programmer \\
+    \midrule
+    Idle on non-matrix work & the unit implements one operation and no other &
+      area and leakage spent for zero throughput on sparse, stencil, graph and
+      scan kernels \citep{esmaeilzadeh2011dark} \\
+    Shape quantisation & $M$, $N$, $K$ must be multiples of the tile &
+      padding is computed at full cost; small or skewed matrices lose a
+      fraction of the machine \\
+    Layout rigidity & the fragment layout is an architectural contract
+      (\cref{fig:ch9-fragment-map}) &
+      hand-written operand code is tied to a shape family, so portability
+      goes through a template library \citep{nvidia_cutlass} \\
+    Numerical opacity & accumulation order and interior width are unspecified &
+      results are not bitwise reproducible across shapes or generations
+      \citep{sun2023dissectingtensorcore} \\
+    Supply pressure & $\peakflops$ rises faster than \smem{} and DRAM
+      bandwidth & $\ridge$ moves right, so kernels that were compute-bound
+      become supply-bound \citep{williams2009roofline} \\
+    Re-specialisation & fixed-function area returns inside the \sm{} &
+      the argument of \cref{ch:graphics-pipeline} runs in reverse
+      \citep{dally2021gpuevolution,keckler2011gpufuture} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ===========================================================================
+\section{What this does to the bargain}
+\label{sec:ch9-bargain}
+
+The \simt{} bargain as this paper has stated it is a trade of a guarantee for
+a density: the programmer gives up any promise that lanes may disagree about
+control flow without cost, and receives thirty-two lanes driven by one
+instruction fetch. \Cref{ch:divergence} is the invoice for that trade. The
+domain-specific turn is a second trade of the same shape, but the currency is
+different. What is given up is not control flow but generality of the
+operation itself: the instruction computes a matrix multiply-accumulate over
+one of a small set of tile shapes, in one of a small set of formats, or it
+does nothing. What is received is another two orders of magnitude of
+amortisation on instruction issue and one order on operand fetch.
+
+\Cref{tab:ch9-ledger} puts the two side by side, and the last row is the one
+worth ending on. The inner loop of a matrix instruction contains no branch,
+no predicate and no data-dependent address, because there is nothing inside
+the instruction for a lane to disagree about: the tile shape is in the
+opcode, the operand distribution is fixed by the architecture, and every lane
+of the warp must participate. The divergence cost analysed in
+\cref{ch:divergence} --- reconvergence stacks, serialised paths, an active
+mask that shrinks --- is therefore exactly zero for the fraction of the
+machine that is most specialised. That is the closing symmetry of the
+argument. The bargain was struck to make wide arithmetic programmable, and
+its cost is paid wherever the program is irregular; the domain-specific turn
+narrows what may be expressed until irregularity is no longer expressible,
+and the cost vanishes with it. \Cref{ch:multigpu} takes the same reasoning
+one level out, to the point where a single die is no longer large enough to
+hold the problem, and \cref{ch:conclusion} settles the ledger for the paper
+as a whole.
+
+\begin{table}[htbp]
+  \centering
+  \caption[The domain-specific turn is the original bargain applied a second time with a different\,\ldots]{The domain-specific turn is the original bargain applied a second
+  time with a different currency: generality of the operation replaces
+  independence of control flow as the thing sold, and the last row shows that
+  the second sale retires the debt incurred by the first, but only inside the
+  specialised unit.}
+  \label{tab:ch9-ledger}
+  \small
+  \begin{tabular}{@{}p{0.20\linewidth}p{0.36\linewidth}p{0.36\linewidth}@{}}
+    \toprule
+    & The \simt{} bargain & The domain-specific bargain \\
+    \midrule
+    What is sold & the guarantee of independent control flow per lane &
+      generality of the operation the instruction performs \\
+    What is bought & $32$ lanes of arithmetic per instruction fetch &
+      a further $128\times$ on issue and $24\times$ on operand fetch
+      (\cref{tab:ch9-operand-amortisation}) \\
+    Unit of work & the scalar thread & the matrix tile \\
+    Unit of issue & the warp & the warp, and now the warp group \\
+    Failure mode & control divergence (\cref{ch:divergence}) &
+      shape mismatch, and an idle unit on any other kernel \\
+    Programmer's duty & keep the lanes of a warp agreeing &
+      keep the tiles full and the operands supplied \\
+    Hardware's duty & correct results under arbitrary divergence &
+      honour the published fragment layout \\
+    Divergence cost & paid wherever the program is irregular &
+      zero: there is no data-dependent control flow to diverge on \\
+    \bottomrule
+  \end{tabular}
+\end{table}

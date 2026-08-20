@@ -1,0 +1,1565 @@
+% ---------------------------------------------------------------------------
+% Chapter 3 -- Flynn, vectors, and where SIMT differs      budget: 16 pages
+% ---------------------------------------------------------------------------
+\chapter{Flynn, Vectors, and Where SIMT Differs}
+\label{ch:simt-vs-simd}
+
+\textbookmap{Primary: \bca{12.3}, \bca{12.5}, \bca{12.5.1}, \bca{12.5.2},
+\bca{12.5.3}, \bca{12.5.4}, \bca{12.5.5}. Secondary: \bca{12.4.8},
+\bcaapp{B}.}
+
+\cref{ch:graphics-pipeline} left the graphics pipeline at the moment its
+fixed-function stages had been replaced by a pool of programmable shader
+processors. That pool is a data-parallel machine, and data-parallel machines
+have a long architectural history that predates graphics entirely. This
+chapter places the GPU inside that history. It does so not to award it a
+label but to isolate exactly one design decision --- the decision that the
+title of this paper calls a bargain --- and to show that everything else
+about the machine is conventional.
+
+The argument runs in three movements. First we set out the classical
+taxonomy and the two classical data-parallel organisations, the architectural
+vector machine and the packed \simd{} extension bolted onto a scalar CPU.
+Second we show that both of them handle data-dependent control flow the same
+way, by predication under a mask, and we derive the cost of doing so. Third
+we define \simt{} and demonstrate that it is the same masked datapath with
+the mask bookkeeping relocated from the compiler into hardware. That
+relocation is the whole of the bargain: it buys a scalar programming model
+and per-lane addressing, and it sells the guarantee that a lane's control
+flow is independent of its neighbours'.
+
+\begin{keypoint}{The claim this chapter establishes}
+A \simt{} core is a masked \simd{} datapath in which the active-lane mask is
+maintained by hardware rather than by the compiler, and in which each lane
+supplies its own memory address rather than inheriting one from a declared
+stride. Every advantage of the model follows from those two changes, and so
+does every pathology: control divergence (\cref{ch:divergence}) is the price
+of the first, and uncoalesced access (\cref{ch:memory}) is the price of the
+second.
+\end{keypoint}
+
+
+\section{Flynn's taxonomy and its limits}
+\label{sec:ch3-flynn}
+
+Flynn classified computers by counting two things: how many instruction
+streams the machine is executing and how many data streams those
+instructions act upon \citep{flynn1966,flynn1972}. Taking each count as
+either one or many yields the familiar four categories, presented as
+\bca{12.3} of the prescribed text and drawn in
+\cref{fig:ch3-flynn-quadrants}.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  % axis headers
+  \node[hdr] at (2.1,3.55) {one data stream};
+  \node[hdr] at (6.3,3.55) {many data streams};
+  \node[hdr, rotate=90] at (-0.75,2.35) {one instruction};
+  \node[hdr, rotate=90] at (-0.75,0.45) {many instructions};
+
+  % SISD
+  \node[blk, minimum width=36mm, minimum height=17mm] (sisd) at (2.1,2.35)
+    {\textbf{SISD}\\[2pt]
+     \scriptsize one PC, one operand set};
+  % SIMD
+  \node[alublk, minimum width=36mm, minimum height=17mm] (simd) at (6.3,2.35)
+    {\textbf{SIMD}\\[2pt]
+     \scriptsize one PC, $W$ operand sets};
+  % MISD
+  \node[idleblk, minimum width=36mm, minimum height=17mm] (misd) at (2.1,0.45)
+    {\textbf{MISD}\\[2pt]
+     \scriptsize $N$ PCs, one operand set};
+  % MIMD
+  \node[ctrlblk, minimum width=36mm, minimum height=17mm] (mimd) at (6.3,0.45)
+    {\textbf{MIMD}\\[2pt]
+     \scriptsize $N$ PCs, $N$ operand sets};
+
+  % examples
+  \node[note, below=1.5mm of sisd, text width=36mm]
+    {scalar RISC pipeline;\\ any single-issue core};
+  \node[note, below=1.5mm of simd, text width=36mm]
+    {Cray-style vector unit;\\ SSE / AVX / SVE;\\ a GPU warp \emph{(disputed)}};
+  \node[note, below=1.5mm of misd, text width=36mm]
+    {systolic checkers;\\ no commercial\\ general-purpose example};
+  \node[note, below=1.5mm of mimd, text width=36mm]
+    {multicore CPU;\\ cluster of nodes;\\ a GPU's set of SMs};
+
+  \draw[timeaxis] (-0.2,3.15) -- (8.6,3.15);
+  \draw[timeaxis] (-0.2,3.15) -- (-0.2,-1.6);
+\end{tikzpicture}
+\caption[Flynn's two-by-two counts instruction streams against data streams, and the fourth cell is\,\ldots]{Flynn's two-by-two counts instruction streams against data streams,
+and the fourth cell is empty of general-purpose machines, which already
+suggests the taxonomy is describing issue hardware rather than useful
+designs. A GPU appears twice, as \simd{} within a warp and as MIMD across
+streaming multiprocessors, and neither entry captures the per-lane program
+counter that makes \simt{} distinct.}
+\label{fig:ch3-flynn-quadrants}
+\end{figure}
+
+Two of the four cells carry the weight. SISD is the scalar pipeline. MIMD is
+the multicore CPU or the cluster, where each thread of control fetches its
+own instructions and there is no architectural requirement that any two
+threads be at the same point in the program. MISD, many instruction streams
+over one datum, has no general-purpose commercial instance; it is normally
+justified only by pointing at redundant fault-tolerant checkers. \simd{} is
+the interesting cell and the subject of \bca{12.5}: one instruction stream,
+many data streams, so one fetch and one decode are amortised over $W$
+operand sets.
+
+The trouble with using this taxonomy on a GPU is that it counts what the
+\emph{hardware issues}, and modern designs deliberately decouple that from
+what the \emph{programmer writes}. It is worth naming the two things
+separately, because the rest of this chapter turns on the distinction.
+
+\begin{description}[leftmargin=1.6em,itemsep=2pt,topsep=3pt]
+\item[Execution model.] What the pipeline actually does per cycle: how many
+  instructions it fetches, how wide the register read is, how many lanes of
+  arithmetic are driven from one opcode. This is what Flynn classifies.
+\item[Programming model.] What the source language promises. This is a
+  contract, and the compiler plus the hardware together are free to
+  implement it however they like.
+\end{description}
+
+\cref{tab:ch3-flynn-gpu} makes the difficulty concrete by asking, for each
+level of a GPU, which Flynn cell it belongs to. The answer changes three
+times as one moves down the hierarchy, which is a symptom that the question
+is being asked at the wrong granularity.
+
+\begin{table}[tbp]
+\centering
+\caption[A single GPU occupies three of Flynn's four cells simultaneously, depending on which level\,\ldots]{A single GPU occupies three of Flynn's four cells simultaneously,
+depending on which level of its hierarchy is examined, so no one label is
+correct for the whole machine; the classification is a property of the
+structure being described rather than of the chip, which is why the
+execution-model and programming-model distinction is needed instead.}
+\label{tab:ch3-flynn-gpu}
+\small
+\begin{tabularx}{\linewidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+\toprule
+Level of the machine & Flynn cell & Why \\
+\midrule
+The whole device, many kernels resident
+  & MIMD
+  & independent instruction streams over independent data \\
+\addlinespace[2pt]
+The set of streaming multiprocessors
+  & MIMD
+  & each \sm{} fetches its own instructions and may be in a different kernel \\
+\addlinespace[2pt]
+Warps within one \sm{}
+  & MIMD
+  & each resident warp has its own program counter and is scheduled
+    independently \\
+\addlinespace[2pt]
+Lanes within one warp
+  & \simd{} in issue
+  & one fetch drives 32 lanes in the same cycle \\
+\addlinespace[2pt]
+Lanes within one warp
+  & \emph{not} \simd{} in semantics
+  & the model guarantees each lane its own logical control flow, which no
+    \simd{} instruction set promises \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The software-side term for the contract a GPU offers is SPMD, single program
+multiple data: the programmer writes one program, and many independent
+logical threads run it over different data, each with its own control flow
+and its own addresses. SPMD is a programming model. It says nothing about
+issue width. It can be implemented on MIMD hardware by giving every thread a
+core, on \simd{} hardware by having a compiler vectorise across threads, or
+--- and this is the GPU's answer --- on \simd{} hardware with an
+instruction-set mechanism that makes the vectorisation the hardware's
+responsibility. \cref{fig:ch3-model-split} draws the three implementations of
+the same contract.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape,
+                    node distance=3mm]
+  \node[hdr] at (2.2,3.0) {programming model};
+  \node[blk, minimum width=34mm, minimum height=13mm] (spmd) at (2.2,2.2)
+    {SPMD source\\[1pt]\scriptsize one program, $T$ logical threads,\\
+     \scriptsize each with its own PC and addresses};
+
+  \node[hdr] at (2.2,1.15) {execution models that satisfy it};
+
+  \node[ctrlblk, minimum width=30mm, minimum height=14mm] (mimd) at (-1.5,0.1)
+    {MIMD\\[1pt]\scriptsize $T$ real PCs\\ \scriptsize (multicore, cluster)};
+  \node[alublk, minimum width=30mm, minimum height=14mm] (csimd) at (2.2,0.1)
+    {compiler \simd{}\\[1pt]\scriptsize 1 PC, mask in software\\
+     \scriptsize (auto-vectoriser, ISPC)};
+  \node[okblk, minimum width=30mm, minimum height=14mm] (simt) at (5.9,0.1)
+    {\simt{}\\[1pt]\scriptsize 1 PC + $W$ logical PCs,\\
+     \scriptsize mask in hardware};
+
+  \draw[ctrlflow] (spmd.south) -- (0.0,1.55) -- (-1.5,1.55) -- (mimd.north);
+  \draw[ctrlflow] (spmd.south) -- (csimd.north);
+  \draw[ctrlflow] (spmd.south) -- (4.4,1.55) -- (5.9,1.55) -- (simt.north);
+
+  \node[note, below=2mm of mimd, text width=30mm]
+    {no width to expose;\\ scheduling cost per thread};
+  \node[note, below=2mm of csimd, text width=30mm]
+    {width in the binary;\\ recompile to change it};
+  \node[note, below=2mm of simt, text width=30mm]
+    {width in the hardware;\\ same binary, wider machine};
+\end{tikzpicture}
+\caption[The same SPMD contract admits three execution models, so classifying a GPU by what it\,\ldots]{The same SPMD contract admits three execution models, so classifying
+a GPU by what it issues answers the wrong question; what distinguishes \simt{}
+from compiler-generated \simd{} is only where the active-lane mask is
+maintained, and that single difference is what keeps the width out of the
+binary.}
+\label{fig:ch3-model-split}
+\end{figure}
+
+\FloatBarrier
+
+
+\section{The architectural vector machine}
+\label{sec:ch3-vector}
+
+The oldest disciplined answer to data parallelism is the architectural
+vector register, and the canonical instance is the Cray-1
+\citep{russell1978cray}, treated in \bca{12.5.1} and \bca{12.5.5}. Its
+essential features are five.
+
+\emph{Vector registers.} The register file holds vectors, not scalars. The
+Cray-1 provided eight vector registers of sixty-four 64-bit elements each
+\citep{russell1978cray}. A vector register is architecturally visible state
+of size $VL$, where $VL$ is the machine's vector length.
+
+\emph{One instruction, one whole operation.} A single \code{V2 = V0 * V1}
+initiates $VL$ multiplications. The instruction is fetched once and decoded
+once.
+
+\emph{Deep pipelines, not wide arrays.} The functional unit need not contain
+$VL$ multipliers. It contains one deeply pipelined multiplier that accepts a
+new element pair every cycle and retires a result every cycle after a fixed
+start-up latency. Throughput comes from the pipeline being kept full for
+$VL$ consecutive cycles, which is guaranteed by construction because the
+elements of a vector register are independent by definition.
+\cref{fig:ch3-vector-unit} draws this.
+
+\emph{Chaining.} If the multiplier's result register is the adder's source
+register, the machine need not wait for the whole multiply to finish before
+starting the add; element $k$ can enter the adder as soon as it leaves the
+multiplier. Chained units form a longer pipeline and the vector instruction
+pair completes in roughly the time of one, plus the second unit's start-up
+latency.
+
+\emph{A load-store unit with strides.} Vector memory instructions take a base
+address and a stride. \code{V0 = mem[base : stride : VL]} fetches $VL$
+elements at addresses $\text{base} + k \cdot \text{stride}$. The access
+pattern is \emph{declared in the instruction}. The memory system therefore
+knows the whole pattern before the first element is returned, and can
+schedule banks accordingly. This is the property whose loss in \simt{} we
+return to in \cref{sec:ch3-breaks}.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  % vector register file
+  \node[hdr] at (1.5,3.35) {vector register file};
+  \foreach \r/\y in {V0/2.7, V1/2.1, V2/1.5} {
+    \node[lbl] at (-0.1,\y) {\r};
+    \foreach \i in {0,...,7} {
+      \node[memcell, minimum size=4.6mm] at ({0.45+\i*0.47},\y) {};
+    }
+    \node[note] at (4.35,\y) {$\cdots$ $VL$};
+  }
+  \draw[brace] (-0.35,3.0) -- (-0.35,1.25) node[midway,left=4pt,note,rotate=90]{};
+
+  % pipelined multiplier
+  \node[hdr] at (8.6,3.35) {one pipelined multiplier};
+  \foreach \s/\i in {S1/0, S2/1, S3/2, S4/3, S5/4} {
+    \node[alublk, minimum width=8mm, minimum height=8mm]
+      (st\i) at ({6.6+\i*1.0},2.55) {\s};
+  }
+  \foreach \i in {0,1,2,3} {
+    \pgfmathtruncatemacro{\j}{\i+1}
+    \draw[flow] (st\i) -- (st\j);
+  }
+  \draw[dataflow] (4.9,2.1) -- (5.6,2.1) -- (5.6,2.55) -- (st0);
+  \node[note, below=1.5mm of st0, text width=16mm] {element $k$\\ enters};
+  \node[note, below=1.5mm of st4, text width=16mm] {element $k-4$\\ leaves};
+
+  % occupancy timeline
+  \node[hdr] at (4.4,0.75) {issue timeline for one vector multiply};
+  \draw[timeaxis] (0.2,-0.15) -- (9.4,-0.15);
+  \node[note] at (9.9,-0.15) {cycles};
+  \foreach \i in {0,...,15} {
+    \node[warmcell, minimum size=4.2mm] at ({0.5+\i*0.5},0.2) {};
+  }
+  \node[note, right=1mm, text width=32mm] at (8.2,0.2)
+    {one fetch, one decode,\\ $VL$ element operations};
+\end{tikzpicture}
+\caption[A vector unit gets its throughput from pipeline depth rather than lane count: a single\,\ldots]{A vector unit gets its throughput from pipeline depth rather than
+lane count: a single multiplier accepts one element pair per cycle for $VL$
+consecutive cycles, so the front end pays for one fetch and one decode per
+$VL$ arithmetic operations, and the independence of the elements is
+guaranteed by the register's definition rather than proved by a compiler.}
+\label{fig:ch3-vector-unit}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.85, transform shape]
+  % --- unchained
+  \node[hdr, anchor=west] at (0,3.9) {(a) unchained: the add waits for the whole multiply};
+  \draw[timeaxis] (0.1,2.15) -- (13.2,2.15);
+  \node[note, anchor=west] at (13.3,2.15) {cycles};
+  \node[lbl, anchor=east] at (-0.05,3.35) {multiply};
+  \foreach \i in {0,...,11} {
+    \node[warmcell, minimum size=4.4mm] at ({0.45+\i*0.5},3.35) {};
+  }
+  \node[lbl, anchor=east] at (-0.05,2.75) {add};
+  \foreach \i in {0,...,11} {
+    \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.5},2.75) {};
+  }
+  \foreach \i in {12,...,23} {
+    \node[warmcell, minimum size=4.4mm] at ({0.45+\i*0.5},2.75) {};
+  }
+  \node[note, anchor=west, text width=20mm] at (12.4,2.9) {$2VL$ cycles};
+
+  % --- chained
+  \node[hdr, anchor=west] at (0,1.55) {(b) chained: element $k$ enters the adder as it leaves the multiplier};
+  \draw[timeaxis] (0.1,-0.2) -- (13.2,-0.2);
+  \node[note, anchor=west] at (13.3,-0.2) {cycles};
+  \node[lbl, anchor=east] at (-0.05,1.0) {multiply};
+  \foreach \i in {0,...,11} {
+    \node[warmcell, minimum size=4.4mm] at ({0.45+\i*0.5},1.0) {};
+  }
+  \node[lbl, anchor=east] at (-0.05,0.4) {add};
+  \foreach \i in {0,1} {
+    \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.5},0.4) {};
+  }
+  \foreach \i in {2,...,13} {
+    \node[activecell, minimum size=4.4mm] at ({0.45+\i*0.5},0.4) {};
+  }
+  \foreach \i in {0,...,11} {
+    \pgfmathtruncatemacro{\j}{\i+2}
+    \draw[dataflow, shorten >=0.5pt, shorten <=0.5pt, opacity=0.55]
+      ({0.45+\i*0.5},0.78) -- ({0.45+\j*0.5},0.62);
+  }
+  \node[note, anchor=west, text width=64mm] at (7.4,0.4)
+    {$VL + \ell$ cycles, where $\ell$ is the adder's start-up latency};
+\end{tikzpicture}
+\caption[Chaining removes the serialisation between dependent vector instructions, so a multiply\,\ldots]{Chaining removes the serialisation between dependent vector
+instructions, so a multiply followed by an add costs one vector traversal
+plus the second unit's start-up latency rather than two traversals; the
+mechanism works only because the elements of a vector register are
+independent by construction, which is the same property that lets a warp
+issue.}
+\label{fig:ch3-chaining}
+\end{figure}
+
+\subsection{What vectorising buys, derived}
+\label{sec:ch3-vector-count}
+
+Consider the element-wise loop \code{y[i] = a*x[i] + y[i]} over $N$
+elements. Count dynamic instructions under a deliberately simple accounting
+convention that we reuse throughout the chapter: one instruction per source
+operation, with three instructions of loop overhead per iteration
+(induction-variable update, limit compare, backward branch), and no
+strength reduction of address arithmetic. The scalar body is two loads, one
+multiply-add, one store; hence
+
+\begin{equation}
+  I_{\text{scalar}} = (4 + 3)\,N = 7N .
+  \label{eq:ch3-scalar-count}
+\end{equation}
+
+The vectorised body is two vector loads, one vector multiply-add, one vector
+store, and the same three instructions of overhead, but now per strip of
+$VL$ elements:
+
+\begin{equation}
+  I_{\text{vector}} = (4 + 3)\left\lceil \frac{N}{VL} \right\rceil
+  = 7\left\lceil \frac{N}{VL} \right\rceil ,
+  \qquad
+  \frac{I_{\text{scalar}}}{I_{\text{vector}}} \;\to\; VL .
+  \label{eq:ch3-vector-count}
+\end{equation}
+
+With $N = 10^{6}$ and the Cray-1's $VL = 64$, the strip count is
+$10^{6}/64 = 15\,625$, so $I_{\text{vector}} = 7 \times 15\,625 =
+109\,375$ against $I_{\text{scalar}} = 7 \times 10^{6} = 7\,000\,000$: a
+reduction of exactly $64\times$, because $N$ divides evenly. The arithmetic
+performed is identical in both cases. What has been removed is $6.89$
+million instruction fetches and decodes.
+
+That is the energy argument, and it is the reason data-parallel hardware
+exists at all rather than being merely convenient. If we assume the front end
+spends a fixed energy $E_{f}$ per instruction fetched and decoded, and the
+functional unit spends $E_{a}$ per element operation, then the front-end
+energy per useful element operation falls from $\tfrac{7}{1}E_{f} = 7E_{f}$
+in the scalar loop to $\tfrac{7}{64}E_{f} \approx 0.109 E_{f}$ in the vector
+loop, a factor of $64$, while $E_{a}$ is unchanged. Fetch, decode, rename
+and scheduling are overhead in the strict sense that they compute none of the
+answer; a data-parallel instruction set is a mechanism for paying that
+overhead once instead of $VL$ times. \cref{ch:second-processor} made this
+argument in terms of area and power budgets; \cref{eq:ch3-vector-count} is
+its instruction-level form.
+
+\subsection{Strip mining}
+\label{sec:ch3-stripmine}
+
+$VL$ is fixed by the hardware and $N$ is not, so a loop of arbitrary trip
+count must be cut into fixed-width strips with a remainder. This is strip
+mining, and \cref{fig:ch3-strip-mining} shows its shape.
+\cref{lst:ch3-stripmine} gives the loop structure explicitly. Note that a
+Cray-style machine holds the current strip length in an architectural vector
+length register, so the remainder is handled by \emph{setting} $VL$ smaller
+for one iteration rather than by writing a separate scalar clean-up loop. The
+packed \simd{} machines of \cref{sec:ch3-packed} have no such register, and
+pay for the remainder in duplicated code.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  % the long iteration space
+  \node[hdr] at (5.0,2.55) {iteration space, $N = 11$ elements, $VL = 4$};
+  \foreach \i in {0,...,10} {
+    \node[memcell, minimum size=5.2mm] at ({0.4+\i*0.58},1.95) {\tiny\i};
+  }
+
+  % strips
+  \foreach \s/\x/\lo/\hi in {1/0.98/0/3, 2/3.30/4/7} {
+    \draw[brace] ({\x-0.87},1.62) -- ({\x+0.87},1.62);
+  }
+  \draw[brace] (4.75,1.62) -- (6.20,1.62);
+
+  \node[okblk, minimum width=20mm, minimum height=7mm] (s1) at (0.98,0.85)
+    {strip 0: $VL=4$};
+  \node[okblk, minimum width=20mm, minimum height=7mm] (s2) at (3.30,0.85)
+    {strip 1: $VL=4$};
+  \node[badblk, minimum width=16mm, minimum height=7mm] (s3) at (5.48,0.85)
+    {remainder: $VL=3$};
+
+  \node[note, below=1.5mm of s1, text width=22mm] {full-width\\ vector op};
+  \node[note, below=1.5mm of s2, text width=22mm] {full-width\\ vector op};
+  \node[note, below=1.5mm of s3, text width=26mm]
+    {short vector: lanes idle,\\ or a scalar tail loop};
+
+  % idle lanes in the remainder
+  \node[hdr] at (8.9,2.55) {remainder lanes};
+  \foreach \i/\st in {0/activecell, 1/activecell, 2/activecell, 3/inactivecell} {
+    \node[\st, minimum size=5.2mm] at ({8.0+\i*0.6},1.95) {};
+  }
+  \node[note, text width=32mm] at (8.9,1.35)
+    {$3$ of $4$ lanes do useful work:\\ efficiency $3/4 = 0.75$ on the\\
+     last strip only};
+\end{tikzpicture}
+\caption[Strip mining cuts a loop of arbitrary trip count into full-width strips plus one short\,\ldots]{Strip mining cuts a loop of arbitrary trip count into full-width
+strips plus one short remainder, so the lane waste is confined to a single
+iteration and is bounded by $(VL-1)/N$; the remainder is a nuisance for the
+programmer, not a throughput problem, and it disappears entirely under
+\simt{} because the grid supplies the iteration space.}
+\label{fig:ch3-strip-mining}
+\end{figure}
+
+\begin{lstlisting}[language={}, caption={Strip mining on a machine with an
+architectural vector length register. The remainder needs no separate code
+path: the last iteration simply sets a shorter vector length, which is why
+this idiom survives into Arm SVE and disappears again in
+\simt{}.}, label={lst:ch3-stripmine}]
+        ; y[i] = a*x[i] + y[i]  for i in [0, n),  hardware max VL = 64
+        S1  = a                  ; scalar operand, broadcast implicitly
+        A1  = n                  ; elements remaining
+        A2  = 0                  ; element offset into x and y
+strip:  VL  = min(A1, 64)        ; architectural vector length register
+        V0  = mem[x + A2 : 1 : VL]   ; one instruction, VL loads, stride 1
+        V1  = mem[y + A2 : 1 : VL]
+        V2  = S1 * V0            ; VL multiplies, pipelined
+        V3  = V2 + V1            ; chains onto the multiply
+        mem[y + A2 : 1 : VL] = V3
+        A2  = A2 + VL
+        A1  = A1 - VL
+        jump strip if A1 > 0     ; at most one short trip, the last
+\end{lstlisting}
+
+\FloatBarrier
+
+
+\section{Packed SIMD in a general-purpose CPU}
+\label{sec:ch3-packed}
+
+The second organisation, \bca{12.5.2} and \bca{12.5.3}, keeps the scalar
+machine and widens some of its registers. Intel's SSE, AVX and AVX-512
+extensions are the reference case \citep{intel_sdm}. The differences from an
+architectural vector machine are not cosmetic.
+
+The registers are short and their width is baked into the instruction
+encoding: 128 bits for SSE, 256 for AVX and AVX2, 512 for AVX-512
+\citep{intel_sdm}, which at 32-bit single precision is four, eight and
+sixteen lanes respectively. There is no vector length register, so a
+recompilation is required to use a wider machine, and a binary compiled for
+one width cannot exploit another. \cref{tab:ch3-isa-growth} collects the
+consequence: because the width is part of the encoding and because each new
+width needs its own load, store, arithmetic, compare, shuffle and mask
+instructions for every element type, the instruction count grows
+combinatorially across generations.
+
+\begin{table}[tbp]
+\centering
+\caption[Packed \simd{} widths in the Intel extensions, with the lane counts derived by dividing the\,\ldots]{Packed \simd{} widths in the Intel extensions, with the lane counts
+derived by dividing the register width by the element width. Because the
+width is encoded in the instruction rather than held in a register, every
+generation duplicates the whole operation set at a new size, which is the
+mechanism behind the combinatorial growth of the extension and the reason a
+length-agnostic design such as Arm SVE was proposed.}
+\label{tab:ch3-isa-growth}
+\begin{tabular}{lcccc}
+\toprule
+Extension & Register width & \multicolumn{3}{c}{Lanes, by element width} \\
+\cmidrule(l){3-5}
+          & (bits)         & 64-bit & 32-bit & 16-bit \\
+\midrule
+SSE / SSE2      & 128 & 2  & 4  & 8  \\
+AVX / AVX2      & 256 & 4  & 8  & 16 \\
+AVX-512         & 512 & 8  & 16 & 32 \\
+\midrule
+Arm SVE         & implementation-defined, & \multicolumn{3}{c}{$VL/64$,
+$VL/32$, $VL/16$} \\
+                & $128$--$2048$ in $128$-bit steps & & & \\
+\bottomrule
+\end{tabular}
+
+\vspace{3pt}
+\begin{minipage}{0.78\linewidth}\footnotesize
+Widths for the Intel extensions from \citet{intel_sdm}; the SVE width range
+from \citet{arm_sve}. Lane counts are derived, not quoted.
+\end{minipage}
+\end{table}
+
+More importantly, somebody must \emph{pack} the data. A packed register holds
+elements that are adjacent in the register, and the instruction set offers
+efficient loads only for elements that are also adjacent in memory and, on
+older extensions, aligned to the register width. Any other layout must be
+assembled by explicit shuffle, permute, unpack or gather instructions before
+the arithmetic can start, and disassembled afterwards.
+\cref{fig:ch3-packing} draws the two cases. Reductions across the lanes of
+one register --- summing eight floats to one --- similarly need dedicated
+horizontal instructions or a logarithmic tree of shuffles and adds, because
+the lanes of a packed register are not individually addressable.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.88, transform shape]
+  % ---- case A: contiguous
+  \node[hdr] at (3.1,3.5) {(a) unit-stride array of scalars};
+  \node[lbl] at (-0.55,2.85) {memory};
+  \foreach \i in {0,...,7} {
+    \node[memcell, minimum size=5.0mm] at ({0.35+\i*0.55},2.85) {\tiny\i};
+  }
+  \node[lbl] at (-0.55,1.75) {register};
+  \foreach \i in {0,...,7} {
+    \node[warmcell, minimum size=5.0mm] at ({0.35+\i*0.55},1.75) {\tiny\i};
+  }
+  \foreach \i in {0,...,7} {
+    \draw[dataflow] ({0.35+\i*0.55},2.6) -- ({0.35+\i*0.55},2.0);
+  }
+  \node[okblk, minimum width=30mm] at (2.05,1.05) {1 load instruction};
+
+  % ---- case B: strided / AoS
+  \node[hdr] at (9.5,3.5) {(b) stride-3 field of a structure};
+  \foreach \i in {0,...,8} {
+    \pgfmathtruncatemacro{\ismem}{mod(\i,3)==0 ? 1 : 0}
+    \ifnum\ismem=1
+      \node[memcell, minimum size=5.0mm] at ({6.6+\i*0.55},2.85) {};
+    \else
+      \node[inactivecell, minimum size=5.0mm] at ({6.6+\i*0.55},2.85) {};
+    \fi
+  }
+  \node[ctrlblk, minimum width=34mm] (shuf) at (8.9,1.95)
+    {loads $+$ shuffle / permute};
+  \foreach \i in {0,3,6} {
+    \draw[dataflow] ({6.6+\i*0.55},2.6) -- ({6.6+\i*0.55},2.35);
+  }
+  \foreach \i in {0,1,2} {
+    \node[warmcell, minimum size=5.0mm] at ({7.4+\i*0.55},1.15) {\tiny\i};
+  }
+  \foreach \i in {3,...,7} {
+    \node[inactivecell, minimum size=5.0mm] at ({7.4+\i*0.55},1.15) {};
+  }
+  \draw[dataflow] (8.9,1.65) -- (8.9,1.42);
+  \node[badblk, minimum width=42mm] at (9.5,0.42)
+    {3 loads $+$ 2 shuffles, 3 of 8 lanes filled};
+\end{tikzpicture}
+\caption[Packing is the programmer's problem on a packed \simd{} machine: a unit-stride array loads\,\ldots]{Packing is the programmer's problem on a packed \simd{} machine:
+a unit-stride array loads in one instruction, whereas one field of an array
+of structures needs several loads and explicit permutes and may still leave
+lanes empty, so the same arithmetic costs several times as many instructions
+purely because of data layout.}
+\label{fig:ch3-packing}
+\end{figure}
+
+\cref{lst:ch3-avx-axpy} writes the loop of \cref{sec:ch3-vector-count} with
+AVX intrinsics. Counting under the same convention as
+\cref{eq:ch3-scalar-count} --- two loads, one fused multiply-add, one store,
+plus three instructions of loop overhead --- gives seven instructions per
+chunk of eight elements. For $N = 1003$ there are
+$\lfloor 1003/8 \rfloor = 125$ full chunks covering $1000$ elements, leaving
+$3$ elements for the scalar tail at seven instructions each:
+
+\begin{equation}
+  I_{\text{AVX}}(1003) = 7 \times 125 \;+\; 7 \times 3 = 875 + 21 = 896,
+  \qquad
+  \frac{I_{\text{scalar}}}{I_{\text{AVX}}} = \frac{7021}{896} = 7.84 .
+  \label{eq:ch3-avx-count}
+\end{equation}
+
+The ideal is $8$, the lane count. The shortfall to $7.84$ is entirely the
+remainder loop, which processes $0.3\%$ of the data using $2.3\%$ of the
+instructions. On the vector machine of \cref{lst:ch3-stripmine} that loss
+does not arise, because the vector length register absorbs the remainder.
+
+Generalising \cref{eq:ch3-avx-count} to arbitrary width $W$ and trip count
+$N$ under the same convention gives
+
+\begin{equation}
+  \frac{I_{W}(N)}{N}
+  = \frac{7\left\lfloor N/W \right\rfloor + 7\,(N \bmod W)}{N} ,
+  \label{eq:ch3-remainder}
+\end{equation}
+
+which is plotted in \cref{fig:ch3-remainder}. The function is a sawtooth: it
+touches the ideal $7/W$ whenever $W$ divides $N$ and rises by up to
+$7(W-1)/N$ immediately after. Widening the machine sharpens the teeth, so a
+$16$-lane extension is worse than an $8$-lane one on awkward trip counts even
+though its ideal is better. This is a real cost of putting the width in the
+instruction encoding, and it is the first of four obligations that \simt{}
+returns to hardware.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[simtaxis,
+  xlabel={trip count $N$},
+  ylabel={instructions per element},
+  xmin=64, xmax=256, ymin=0.3, ymax=1.85,
+  legend pos=north east,
+  legend columns=2]
+  \addplot[draw=simtorange, samples at={64,65,...,256}]
+    {(7*floor(x/8) + 7*mod(x,8))/x};
+  \addlegendentry{$W = 8$}
+  \addplot[draw=simtred, samples at={64,65,...,256}]
+    {(7*floor(x/16) + 7*mod(x,16))/x};
+  \addlegendentry{$W = 16$}
+  \addplot[draw=simtorange!60, dashed, domain=64:256, samples=2] {0.875};
+  \addlegendentry{ideal $7/8$}
+  \addplot[draw=simtred!60, dashed, domain=64:256, samples=2] {0.4375};
+  \addlegendentry{ideal $7/16$}
+\end{axis}
+\end{tikzpicture}
+\caption[The scalar remainder loop of a packed \simd{} kernel makes the instruction count a sawtooth\,\ldots]{The scalar remainder loop of a packed \simd{} kernel makes the
+instruction count a sawtooth function of the trip count, derived from
+\cref{eq:ch3-remainder}; a wider register lowers the ideal but raises the
+worst case, so the benefit of widening a packed extension is realised only on
+trip counts that happen to divide the width.}
+\label{fig:ch3-remainder}
+\end{figure}
+
+\begin{lstlisting}[language=C, caption={The same loop with AVX intrinsics.
+Three obligations that the vector machine placed in hardware are visible in
+the source: the width $8$ is written into the loop bound, the tail loop
+duplicates the body, and the broadcast of the scalar \code{a} is
+explicit.}, label={lst:ch3-avx-axpy}]
+void axpy_avx(float *y, const float *x, float a, int n)
+{
+  const __m256 va = _mm256_set1_ps(a);   /* broadcast: explicit */
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {           /* width 8 is in the source */
+    __m256 vx = _mm256_loadu_ps(x + i);
+    __m256 vy = _mm256_loadu_ps(y + i);
+    vy = _mm256_fmadd_ps(va, vx, vy);
+    _mm256_storeu_ps(y + i, vy);
+  }
+  for (; i < n; i++)                     /* remainder: duplicated body */
+    y[i] = a * x[i] + y[i];
+}
+\end{lstlisting}
+
+\FloatBarrier
+
+
+\section{Control flow in a data-parallel machine}
+\label{sec:ch3-masks}
+
+Everything so far assumed that every element wants the same operation. Put a
+data-dependent conditional inside the loop and the assumption fails:
+
+\begin{center}
+\code{for (i) if (x[i] < 0) y[i] = 0; else y[i] = a*x[i];}
+\end{center}
+
+A single instruction stream cannot branch two ways at once. \bca{12.5.4}
+sets out the classical repertoire of answers, and all of them amount to the
+same trick: execute both sides and suppress the writes you do not want.
+
+\begin{description}[leftmargin=1.6em,itemsep=2pt,topsep=3pt]
+\item[Predicated execution.] Each instruction carries a predicate, and lanes
+  whose predicate is false compute the result but do not commit it.
+\item[Mask registers.] The predicate is held in an architectural register of
+  $W$ bits, one per lane, produced by a vector compare. AVX-512 exposes
+  eight such registers; SVE exposes sixteen \citep{intel_sdm,arm_sve}.
+\item[Select or blend.] Compute both results unconditionally into two
+  registers, then merge them lane-wise under the mask with one
+  \code{blend} or \code{select}.
+\item[Both-sides execution.] For control flow too complex to flatten, the
+  compiler emits both basic blocks in sequence with complementary masks.
+\end{description}
+
+\cref{fig:ch3-mask-blend} draws the mask-and-blend execution of an if-else
+over eight lanes. The essential and often-missed point is visible in the
+figure: the machine issues the instructions of \emph{both} arms, and each
+arm's issue is wasted on the lanes that did not take it.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  \def\lx{1.9}
+  \node[hdr] at (5.3,4.35) {lanes};
+  \foreach \i in {0,...,7} { \node[note] at ({\lx+\i*0.85},4.0) {\i}; }
+
+  % mask row
+  \node[lbl, anchor=east] at (\lx-0.65,3.45) {\code{vcmplt} $\to$ mask};
+  \foreach \i/\m in {0/1, 1/0, 2/0, 3/1, 4/1, 5/1, 6/0, 7/0} {
+    \ifnum\m=1
+      \node[activecell, minimum size=6.4mm] at ({\lx+\i*0.85},3.45) {1};
+    \else
+      \node[inactivecell, minimum size=6.4mm] at ({\lx+\i*0.85},3.45) {0};
+    \fi
+  }
+
+  % then arm
+  \node[lbl, anchor=east] at (\lx-0.65,2.6) {\code{vxor} (then: $y=0$)};
+  \foreach \i/\m in {0/1, 1/0, 2/0, 3/1, 4/1, 5/1, 6/0, 7/0} {
+    \ifnum\m=1
+      \node[activecell, minimum size=6.4mm] at ({\lx+\i*0.85},2.6) {keep};
+    \else
+      \node[hotcell, minimum size=6.4mm] at ({\lx+\i*0.85},2.6) {drop};
+    \fi
+  }
+
+  % else arm
+  \node[lbl, anchor=east] at (\lx-0.65,1.75) {\code{vmulps} (else: $y=ax$)};
+  \foreach \i/\m in {0/1, 1/0, 2/0, 3/1, 4/1, 5/1, 6/0, 7/0} {
+    \ifnum\m=1
+      \node[hotcell, minimum size=6.4mm] at ({\lx+\i*0.85},1.75) {drop};
+    \else
+      \node[activecell, minimum size=6.4mm] at ({\lx+\i*0.85},1.75) {keep};
+    \fi
+  }
+
+  % blend
+  \node[lbl, anchor=east] at (\lx-0.65,0.9) {\code{vblendvps} $\to$ result};
+  \foreach \i in {0,...,7} {
+    \node[warmcell, minimum size=6.4mm] at ({\lx+\i*0.85},0.9) {ok};
+  }
+
+  \draw[ctrlflow] (\lx-0.9,3.45) -- (\lx-0.9,0.9);
+
+  \node[note, text width=42mm, anchor=west] at (9.2,2.2)
+    {both arms are issued;\\ $8$ of $16$ lane-slots produce\\
+     results that are discarded};
+  \node[note, text width=42mm, anchor=west] at (9.2,0.9)
+    {one blend commits the\\ surviving lane of each pair};
+\end{tikzpicture}
+\caption[Masked execution of an if-else issues both arms over all eight lanes and then blends, so\,\ldots]{Masked execution of an if-else issues both arms over all eight
+lanes and then blends, so exactly half the lane-slots of the two arms are
+thrown away regardless of how the condition happens to split; the waste is a
+property of the union of the two paths, not of the probability of either.}
+\label{fig:ch3-mask-blend}
+\end{figure}
+
+\subsection{The cost model, derived}
+\label{sec:ch3-maskcost}
+
+Let the group be $W$ lanes wide. Let the lane-wise condition be true with
+probability $p$, independently across lanes. Let the \emph{then} arm contain
+$c_{1}$ instructions and the \emph{else} arm $c_{2}$. A masked machine must
+issue an arm whenever at least one lane needs it, so
+
+\begin{align}
+  \mathbb{E}[\text{issues}]
+    &= c_{1}\bigl(1 - (1-p)^{W}\bigr) \;+\; c_{2}\bigl(1 - p^{W}\bigr),
+    \label{eq:ch3-mask-issues}\\
+  \mathbb{E}[\text{useful lane-ops}]
+    &= W\bigl(p\,c_{1} + (1-p)\,c_{2}\bigr).
+    \label{eq:ch3-mask-useful}
+\end{align}
+
+Define lane utilisation $U$ as useful lane-operations divided by issued
+lane-slots, the latter being $W$ times the issue count. Then
+
+\begin{equation}
+  U(p) \;=\;
+  \frac{p\,c_{1} + (1-p)\,c_{2}}
+       {c_{1}\bigl(1 - (1-p)^{W}\bigr) + c_{2}\bigl(1 - p^{W}\bigr)} .
+  \label{eq:ch3-util-general}
+\end{equation}
+
+The structure of \cref{eq:ch3-util-general} is the point. The numerator is an
+\emph{expectation} over the two paths; the denominator is very nearly the
+\emph{union} of them, because $(1-p)^{W}$ and $p^{W}$ both vanish quickly as
+$W$ grows. Work is proportional to the union of the paths taken by any lane,
+not to the average path length. For the symmetric case $c_{1} = c_{2}$,
+
+\begin{equation}
+  U(p) \;=\; \frac{1}{2 - (1-p)^{W} - p^{W}} .
+  \label{eq:ch3-util-sym}
+\end{equation}
+
+This is $1$ at $p = 0$ and at $p = 1$, as it must be: a uniformly taken
+branch costs nothing. Its minimum is at $p = \tfrac{1}{2}$, where
+$(1-p)^{W} + p^{W} = 2^{1-W}$ and hence
+
+\begin{equation}
+  U_{\min} = \frac{1}{2 - 2^{1-W}}
+  \;\xrightarrow[W \to \infty]{}\; \frac{1}{2} .
+  \label{eq:ch3-util-min}
+\end{equation}
+
+For $W = 32$, $2^{1-32} = 2^{-31} \approx 4.66 \times 10^{-10}$, so
+$U_{\min} = 0.5000000001$. Half the machine is lost to a single
+evenly-split two-way branch, and no amount of scheduling cleverness recovers
+it, because the loss is in the instruction issue itself.
+
+An $n$-way switch, with each lane selecting one of $n$ equally likely arms of
+$c$ instructions each, generalises the same argument. Arm $k$ must be issued
+unless no lane selected it, which has probability $(1 - 1/n)^{W}$, so
+
+\begin{equation}
+  U_{n} \;=\; \frac{Wc}{W \cdot n\,c\,\bigl(1 - (1-1/n)^{W}\bigr)}
+  \;=\; \frac{1}{n\bigl(1 - (1-1/n)^{W}\bigr)} .
+  \label{eq:ch3-util-nway}
+\end{equation}
+
+\cref{tab:ch3-nway} evaluates \cref{eq:ch3-util-nway} at $W = 32$ and
+compares it with the naive $1/n$. The two agree until $n$ approaches $W$, at
+which point unvisited arms start to be skipped and the real utilisation
+exceeds $1/n$; at $n = 32$ we get $0.0490$ against $1/32 = 0.0313$. Even so,
+an eight-way switch inside a warp costs seven eighths of the machine.
+\cref{fig:ch3-util-curves} plots both results.
+
+\begin{table}[tbp]
+\centering
+\caption[Utilisation of a $32$-lane masked machine on an $n$-way switch, evaluated\,\ldots]{Utilisation of a $32$-lane masked machine on an $n$-way switch,
+evaluated from \cref{eq:ch3-util-nway}. The naive estimate $1/n$ is a good
+approximation until $n$ becomes comparable with the lane count, after which
+some arms go unvisited and the machine does slightly better than $1/n$; the
+qualitative conclusion is unchanged, in that multi-way control flow costs
+almost all of a wide machine.}
+\label{tab:ch3-nway}
+\begin{tabular}{ccccc}
+\toprule
+$n$ & $(1 - 1/n)^{32}$ & arms issued, expected & $U_{n}$ & $1/n$ \\
+\midrule
+2  & $2.33\times10^{-10}$ & 2.000  & 0.5000 & 0.5000 \\
+4  & $1.00\times10^{-4}$  & 3.9996 & 0.2500 & 0.2500 \\
+8  & $1.393\times10^{-2}$ & 7.889  & 0.1268 & 0.1250 \\
+16 & $1.268\times10^{-1}$ & 13.971 & 0.0716 & 0.0625 \\
+32 & $3.620\times10^{-1}$ & 20.415 & 0.0490 & 0.0313 \\
+\bottomrule
+\end{tabular}
+
+\vspace{3pt}
+\begin{minipage}{0.62\linewidth}\footnotesize
+All entries derived from \cref{eq:ch3-util-nway} with $W = 32$; no
+measurement is involved.
+\end{minipage}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{subfigure}{0.49\linewidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[simtaxis,
+  width=\linewidth, height=5.4cm,
+  xlabel={fraction of lanes taking the \emph{then} arm, $p$},
+  ylabel={lane utilisation $U(p)$},
+  xmin=0, xmax=1, ymin=0.45, ymax=1.02,
+  legend pos=north east]
+  \addplot[draw=simtgreen, samples=201, domain=0:1]
+    {1/(2 - pow(1-x,4) - pow(x,4))};
+  \addlegendentry{$W=4$}
+  \addplot[draw=simtorange, samples=201, domain=0:1]
+    {1/(2 - pow(1-x,8) - pow(x,8))};
+  \addlegendentry{$W=8$}
+  \addplot[draw=simtred, samples=201, domain=0:1]
+    {1/(2 - pow(1-x,32) - pow(x,32))};
+  \addlegendentry{$W=32$}
+  \addplot[draw=simtgray, dashed, domain=0:1, samples=2] {0.5};
+  \addlegendentry{asymptote $1/2$}
+\end{axis}
+\end{tikzpicture}
+\caption[Two-way branch, \cref{eq:ch3-util-sym}]{Two-way branch, \cref{eq:ch3-util-sym}.}
+\label{fig:ch3-util-twoway}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.49\linewidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[simtbar,
+  width=\linewidth, height=5.4cm,
+  symbolic x coords={2,4,8,16,32}, xtick=data,
+  xlabel={arms of the switch, $n$},
+  ylabel={lane utilisation $U_{n}$},
+  ymin=0, ymax=0.58,
+  legend pos=north east]
+  \addplot[draw=simtred, fill=simtred!30]
+    coordinates {(2,0.5000) (4,0.2500) (8,0.1268) (16,0.0716) (32,0.0490)};
+  \addlegendentry{$U_{n}$, $W=32$}
+  \addplot[draw=simtgray, fill=simtgray!25]
+    coordinates {(2,0.5000) (4,0.2500) (8,0.1250) (16,0.0625) (32,0.0313)};
+  \addlegendentry{naive $1/n$}
+\end{axis}
+\end{tikzpicture}
+\caption[$n$-way switch, \cref{eq:ch3-util-nway}]{$n$-way switch, \cref{eq:ch3-util-nway}.}
+\label{fig:ch3-util-nway}
+\end{subfigure}
+\caption[Utilisation of a masked machine, derived rather than measured]{Utilisation of a masked machine, derived rather than measured. A
+two-way branch loses nothing when the condition is uniform across the group
+and loses half the machine when it splits evenly, and the loss becomes sharper
+as the group widens; a multi-way switch loses roughly $1 - 1/n$ of the
+machine. Wider groups are therefore not free, and this curve is the reason
+\cref{ch:divergence} exists as a separate chapter.}
+\label{fig:ch3-util-curves}
+\end{figure}
+
+\FloatBarrier
+
+
+\section{SIMT}
+\label{sec:ch3-simt}
+
+\simt{} is the organisation introduced with the Tesla architecture
+\citep{lindholm2008tesla} and formalised as a programming contract in the
+CUDA specification \citep{nvidia_cuda_guide}. Stated precisely, and with each
+clause mattering:
+
+\begin{enumerate}[leftmargin=1.8em,itemsep=2pt,topsep=3pt]
+\item The hardware groups logical threads into fixed-size \emph{warps} of
+  $32$ lanes and issues one instruction per warp per issue slot
+  \citep{lindholm2008tesla,nvidia_cuda_guide}.
+\item Each lane owns a private slice of the register file. Lane $k$'s
+  \code{r5} is physically distinct from lane $k+1$'s \code{r5}, so per-lane
+  private state is architectural rather than something the programmer packs.
+\item Each lane has its own \emph{logical} program counter. The warp shares
+  one physical fetch, but the model guarantees that lane $k$ observes the
+  control-flow path its own data selects.
+\item The \emph{hardware} maintains the active-lane mask and the
+  reconvergence bookkeeping needed to keep clause 3 true
+  \citep{lindholm2008tesla,nickolls2010gpuera}. No mask register appears in
+  the source program, and the compiler emits no blend.
+\end{enumerate}
+
+\cref{fig:ch3-warp-anatomy} draws the resulting structure. It is worth
+pausing on how small the delta is. Clauses 1 and 2 describe a $32$-lane
+packed \simd{} unit with a very large register file. Clause 4 is the entire
+architectural novelty, and clause 3 is what clause 4 buys.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.73, transform shape]
+  % single fetch
+  \node[ctrlblk, minimum width=52mm, minimum height=9mm] (fetch) at (8.4,5.2)
+    {one instruction fetch, one decode, one issue slot};
+  \node[note, right=2mm of fetch, text width=30mm]
+    {front-end cost paid once\\ for 32 lanes};
+
+  % hardware mask
+  \node[hdr, anchor=east] at (0.0,4.1) {hardware};
+  \node[hdr, anchor=east] at (0.0,3.7) {active mask};
+  \foreach \i in {0,...,31} {
+    \pgfmathtruncatemacro{\act}{(\i<11 || (\i>15 && \i<24)) ? 1 : 0}
+    \ifnum\act=1
+      \node[activecell] at ({0.55+\i*0.52},3.9) {};
+    \else
+      \node[inactivecell] at ({0.55+\i*0.52},3.9) {};
+    \fi
+  }
+  \draw[ctrlflow] (fetch.south) -- (8.4,4.25);
+
+  % lanes: datapath
+  \node[hdr, anchor=east] at (0.0,2.7) {lane ALUs};
+  \foreach \i in {0,...,31} {
+    \node[warmcell] at ({0.55+\i*0.52},2.7) {};
+  }
+  \foreach \i in {0,...,31} {
+    \draw[ctrlflow, shorten >=1pt, shorten <=1pt]
+      ({0.55+\i*0.52},3.62) -- ({0.55+\i*0.52},2.98);
+  }
+
+  % per-lane register slices
+  \node[hdr, anchor=east] at (0.0,1.6) {private};
+  \node[hdr, anchor=east] at (0.0,1.2) {registers};
+  \foreach \i in {0,...,31} {
+    \node[memcell, minimum height=11mm] at ({0.55+\i*0.52},1.4) {};
+  }
+  \foreach \i in {0,...,31} {
+    \draw[dataflow, shorten >=1pt, shorten <=1pt]
+      ({0.55+\i*0.52},1.98) -- ({0.55+\i*0.52},2.42);
+  }
+
+  % per-lane addresses
+  \node[hdr, anchor=east] at (0.0,0.1) {addresses};
+  \foreach \i in {0,...,31} {
+    \node[memcell] at ({0.55+\i*0.52},0.1) {};
+  }
+  \foreach \i in {0,...,31} {
+    \draw[dataflow, shorten >=1pt, shorten <=1pt]
+      ({0.55+\i*0.52},0.82) -- ({0.55+\i*0.52},0.38);
+  }
+  \node[memblk, minimum width=52mm, minimum height=9mm] (coal) at (8.4,-1.1)
+    {coalescing hardware: 32 addresses $\to$ transactions};
+  \foreach \i in {0,...,31} {
+    \draw[dataflow, shorten >=1pt]
+      ({0.55+\i*0.52},-0.18) -- (8.4,-0.65);
+  }
+
+  \node[note, right=2mm of coal, text width=30mm]
+    {no stride is declared, so\\ the pattern is discovered\\ at run time
+     (\cref{ch:memory})};
+\end{tikzpicture}
+\caption[A warp is a $32$-lane \simd{} datapath in which the mask is hardware state and each lane\,\ldots]{A warp is a $32$-lane \simd{} datapath in which the mask is hardware
+state and each lane supplies its own address, so the two structures a packed
+\simd{} programmer must build by hand --- the mask and the packing --- are
+exactly the two structures the GPU builds for itself, and the coalescer at
+the bottom is the cost of the second.}
+\label{fig:ch3-warp-anatomy}
+\end{figure}
+
+\subsection{What the programmer gains}
+
+\emph{Scalar source code.} The kernel body is written for one element, in
+ordinary C, with ordinary \code{if} and \code{for}. There is no vector type,
+no intrinsic and no mask variable.
+
+\emph{Per-lane addressing.} Because each lane computes its own address, a
+gather is an ordinary load of \code{x[idx[i]]} and a scatter is an ordinary
+store. On a packed \simd{} machine these are special instructions if they
+exist at all; here they are the same load instruction the compiler always
+emits, and the address divergence is resolved downstream by the coalescer.
+
+\emph{No strip mining.} The launch configuration supplies the iteration
+space. The programmer names a grid of threads, one per element, and the
+hardware maps them to warps. The remainder that
+\cref{fig:ch3-strip-mining} had to draw explicitly becomes a single
+\code{if (i < n)} guard, which the mask handles like any other conditional.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  % grid of threads
+  \node[hdr, anchor=west] at (0,3.6)
+    {launch declares a grid of $\lceil n/256 \rceil$ blocks of $256$ threads};
+  \foreach \b in {0,1,2} {
+    \node[ctrlblk, minimum width=22mm, minimum height=7mm]
+      (b\b) at ({1.55+\b*2.6},2.85) {block \b};
+  }
+  \node[note] at (9.2,2.85) {$\cdots$};
+  \node[badblk, minimum width=22mm, minimum height=7mm] (blast) at (11.5,2.85)
+    {last block};
+
+  % warps
+  \node[hdr, anchor=west] at (0,2.0) {hardware cuts each block into warps of 32};
+  \foreach \w in {0,...,7} {
+    \node[okblk, minimum width=11mm, minimum height=6mm]
+      (w\w) at ({0.9+\w*1.2},1.25) {w\w};
+  }
+  \draw[ctrlflow] (b0.south) -- (1.55,1.58);
+  \node[note, anchor=west, text width=34mm] at (10.0,1.25)
+    {no source construct\\ names the number 32};
+
+  % the guard
+  \node[hdr, anchor=west] at (0,0.45) {only the final warp is partly masked};
+  \foreach \i in {0,...,31} {
+    \pgfmathtruncatemacro{\act}{\i<19 ? 1 : 0}
+    \ifnum\act=1
+      \node[activecell, minimum size=4.6mm] at ({0.7+\i*0.47},-0.25) {};
+    \else
+      \node[inactivecell, minimum size=4.6mm] at ({0.7+\i*0.47},-0.25) {};
+    \fi
+  }
+  \node[note, anchor=west, text width=90mm] at (0.5,-0.95)
+    {\code{if (i < n)} clears the tail lanes: the whole of strip mining,
+     in one line};
+\end{tikzpicture}
+\caption[The launch configuration supplies the iteration space, so the loop that strip mining had to\,\ldots]{The launch configuration supplies the iteration space, so the loop
+that strip mining had to write by hand does not appear in a \simt{} kernel at
+all; the remainder degenerates into a single bounds predicate that clears the
+tail lanes of one warp, and the group width $32$ is named nowhere in the
+source.}
+\label{fig:ch3-grid-mapping}
+\end{figure}
+
+\emph{Width portability.} The width is not in the binary. Warp size is a
+hardware property, and the number of warps resident is a scheduling
+decision, so the same source and, within an instruction-set generation, the
+same binary run on a machine with more lanes \citep{nickolls2010gpuera}.
+This is the property that packed \simd{} conspicuously lacks and that Arm SVE
+was designed to recover on the CPU side \citep{arm_sve}.
+
+\subsection{What the programmer pays}
+
+\emph{Divergence serialises.} Clause 3 is a promise about observed
+behaviour, not about time. When lanes of one warp take different paths, the
+hardware issues the paths one after another with complementary masks, and
+\cref{eq:ch3-util-sym} applies verbatim: the derivation of
+\cref{sec:ch3-maskcost} was written for a masked machine and a warp is one.
+The difference is that the loss is now invisible in the source, because
+nothing in a scalar \code{if} statement announces that it costs a factor of
+two. \cref{ch:divergence} treats the mechanism, the reconvergence stack, and
+the architectural responses to it.
+
+\emph{Addressing freedom becomes a memory-system problem.} A vector load
+declares its stride and the memory system plans accordingly. A warp's load
+presents $32$ independent addresses and the coalescer must discover the
+pattern per instruction. When the addresses fall in one cache line the cost
+is one transaction; when they scatter it can be $32$.
+\cref{ch:memory} quantifies this. The freedom that made gather free is the
+same freedom that makes memory behaviour data-dependent.
+
+\FloatBarrier
+
+
+\section{The same kernel four ways}
+\label{sec:ch3-four-ways}
+
+The argument of this chapter is best made by writing one kernel four times.
+Take the clamp-and-scale operation
+
+\begin{equation}
+  y_{i} = \begin{cases}
+    0        & \text{if } x_{i} < 0,\\
+    a\,x_{i} & \text{otherwise,}
+  \end{cases}
+  \qquad i = 0, \ldots, N-1,
+  \label{eq:ch3-kernel}
+\end{equation}
+
+chosen because it is trivially data-parallel yet contains a genuine
+data-dependent branch. \cref{lst:ch3-scalar,lst:ch3-avx-clamp,%
+lst:ch3-vec-clamp,lst:ch3-cuda-clamp} give the four versions.
+
+\begin{lstlisting}[language=C, caption={Scalar C. Nothing is packed, no mask
+exists, there is no remainder because there is no width, and divergence is
+not a concept: the branch simply is or is not taken. This is the baseline
+against which the other three are read.}, label={lst:ch3-scalar}]
+void clamp_scale(float *y, const float *x, float a, int n)
+{
+  for (int i = 0; i < n; i++) {
+    float v = x[i];
+    y[i] = (v < 0.0f) ? 0.0f : a * v;
+  }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[language=C, caption={Packed \simd{} with AVX intrinsics.
+Four obligations are now explicit in the source: the width 8, the compare
+that materialises the mask, the blend that commits it, and the duplicated
+tail loop. Both arms are computed unconditionally on every chunk.},
+label={lst:ch3-avx-clamp}]
+void clamp_scale_avx(float *y, const float *x, float a, int n)
+{
+  const __m256 va = _mm256_set1_ps(a);
+  const __m256 vz = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 v = _mm256_loadu_ps(x + i);
+    __m256 m = _mm256_cmp_ps(v, vz, _CMP_LT_OS);  /* mask: programmer's */
+    __m256 s = _mm256_mul_ps(va, v);              /* else arm, all lanes */
+    __m256 r = _mm256_blendv_ps(s, vz, m);        /* then arm folded in  */
+    _mm256_storeu_ps(y + i, r);
+  }
+  for (; i < n; i++) {                            /* remainder */
+    float v = x[i];
+    y[i] = (v < 0.0f) ? 0.0f : a * v;
+  }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[language={}, caption={Vector-machine pseudo-assembly. The
+mask lives in an architectural register \code{VM} and gates the write-back of
+the multiply; the vector length register absorbs the remainder. The
+bookkeeping is still the programmer's, but the machine at least provides
+registers to keep it in.}, label={lst:ch3-vec-clamp}]
+        ; y[i] = (x[i] < 0) ? 0 : a*x[i],  hardware max VL = 64
+        S1  = a
+        S2  = 0.0
+        A1  = n                      ; elements remaining
+        A2  = 0                      ; offset
+strip:  VL  = min(A1, 64)            ; remainder handled by shortening VL
+        V0  = mem[x + A2 : 1 : VL]   ; declared stride 1
+        VM  = (V0 < S2)              ; vector mask register, VL bits
+        V1  = S2                     ; broadcast 0 into all VL elements
+        V1  = S1 * V0 , !VM          ; multiply, write-enabled where VM = 0
+        mem[y + A2 : 1 : VL] = V1
+        A2  = A2 + VL
+        A1  = A1 - VL
+        jump strip if A1 > 0
+\end{lstlisting}
+
+\begin{lstlisting}[language=CUDA, caption={The \simt{} version. The body is
+the scalar body of \cref{lst:ch3-scalar} with the loop deleted; the grid
+supplies the iteration space, the guard replaces the remainder loop, and no
+mask is named anywhere because the hardware owns it.},
+label={lst:ch3-cuda-clamp}]
+__global__ void clamp_scale(float *y, const float *x, float a, int n)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {                    /* the remainder, as a predicate */
+    float v = x[i];
+    y[i] = (v < 0.0f) ? 0.0f : a * v;   /* the branch, unannotated */
+  }
+}
+\end{lstlisting}
+
+\cref{tab:ch3-four-ways} compares them along the axes that matter, and
+\cref{tab:ch3-instr-counts} counts instructions for all four under one
+convention.
+
+\begin{table}[tbp]
+\centering
+\caption[The four implementations of \cref{eq:ch3-kernel}, compared by who performs each item of\,\ldots]{The four implementations of \cref{eq:ch3-kernel}, compared by who
+performs each item of bookkeeping. Reading the table column by column, \simt{}
+differs from the vector machine in exactly one respect --- every row that
+says ``programmer'' or ``compiler'' becomes ``hardware'' --- which is the
+substance of the claim that \simt{} is a \simd{} datapath with the
+bookkeeping relocated.}
+\label{tab:ch3-four-ways}
+\small
+\begin{tabularx}{\linewidth}{@{}l *{4}{>{\raggedright\arraybackslash}X}@{}}
+\toprule
+& \textbf{Scalar C} & \textbf{Packed \simd{}} & \textbf{Vector machine}
+& \textbf{\simt{}} \\
+\midrule
+Packs the data
+  & nobody
+  & programmer, via loads and shuffles
+  & load unit, from a declared stride
+  & hardware, from 32 lane addresses \\
+\addlinespace[2pt]
+Computes the mask
+  & nobody
+  & programmer, explicit \code{vcmp}
+  & programmer, into \code{VM}
+  & hardware, on every branch \\
+\addlinespace[2pt]
+Handles the remainder
+  & no remainder exists
+  & duplicated scalar tail loop
+  & shorten the $VL$ register
+  & one \code{if (i < n)} predicate \\
+\addlinespace[2pt]
+On divergence
+  & branch taken or not; no cost
+  & both arms issued, blend commits
+  & both arms issued under complementary masks
+  & both arms issued serially; source is silent \\
+\addlinespace[2pt]
+Utilisation on a split branch
+  & $1$ (one lane)
+  & $U$ of \cref{eq:ch3-util-sym} with $W{=}8$
+  & $U$ of \cref{eq:ch3-util-sym} with $W{=}VL$
+  & $U$ of \cref{eq:ch3-util-sym} with $W{=}32$ \\
+\addlinespace[2pt]
+If the machine widens
+  & no change, no gain
+  & rewrite the kernel, recompile
+  & raise $VL$; same code if it is a register
+  & no change to source or binary \\
+\addlinespace[2pt]
+Gather or scatter
+  & ordinary load
+  & special instruction, or scalar fallback
+  & indexed vector load, if provided
+  & ordinary load; cost moves to the coalescer \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[tbp]
+\centering
+\caption[Dynamic instruction counts for the four versions of \cref{eq:ch3-kernel} over $1024$\,\ldots]{Dynamic instruction counts for the four versions of
+\cref{eq:ch3-kernel} over $1024$ elements, derived by counting the listings
+under one stated convention. The vector machine amortises best because its
+$VL$ of $64$ is twice the warp width and it pays no per-strip index
+arithmetic, whereas \simt{} recomputes the thread index in every warp; the
+comparison shows that \simt{}'s advantage is programmability, not
+front-end efficiency.}
+\label{tab:ch3-instr-counts}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Version & Width & Body & Overhead & Instructions & Per \\
+        & $W$   & instr. & instr.  & per $1024$   & element \\
+\midrule
+Scalar C (\cref{lst:ch3-scalar})            & 1  & 5 & 3 & $8 \times 1024 = 8192$ & 8.000 \\
+Packed AVX (\cref{lst:ch3-avx-clamp})       & 8  & 5 & 3 & $8 \times 128 = 1024$  & 1.000 \\
+Vector, $VL=64$ (\cref{lst:ch3-vec-clamp})  & 64 & 6 & 3 & $9 \times 16 = 144$    & 0.141 \\
+\simt{} warp (\cref{lst:ch3-cuda-clamp})    & 32 & 5 & 4 & $9 \times 32 = 288$    & 0.281 \\
+\bottomrule
+\end{tabular}
+
+\vspace{3pt}
+\begin{minipage}{0.88\linewidth}\footnotesize
+Convention: one instruction per source operation; body counts load, compare,
+multiply, select or masked write, and store; overhead counts induction
+update, limit compare and branch for the loop-based versions, and two index
+operations plus compare and predicated branch for \simt{}. The vector body
+additionally includes setting the length register and broadcasting zero.
+Front-end amortisation relative to scalar: $8192/1024 = 8.0\times$,
+$8192/144 = 56.9\times$, $8192/288 = 28.4\times$. No measurement is involved.
+\end{minipage}
+\end{table}
+
+Read \cref{tab:ch3-four-ways} column by column. The packed \simd{} column and
+the \simt{} column describe hardware that does the same thing on divergence:
+issue both arms, discard the inactive lanes, and lose the utilisation that
+\cref{eq:ch3-util-sym} predicts. The rows differ only in \emph{who} arranges
+it. Packing, mask computation, remainder handling and width adaptation are
+four separate obligations, and \simt{} moves all four from software to
+hardware. That is the whole substance of the bargain, and it explains both
+halves of the trade: the programming model becomes scalar and portable, and
+in exchange the programmer loses the ability to see, reason about or control
+the mask, which is precisely why divergence is a performance bug that the
+source code does not reveal.
+
+\begin{keypoint}{The bargain, stated}
+\simt{} does not remove the \simd{} penalty for divergent control flow; it
+removes the \simd{} \emph{bookkeeping} for it. \cref{eq:ch3-util-sym} holds
+identically on an AVX unit and on a warp. What changes is that the AVX
+programmer wrote the mask and therefore knows the cost, while the CUDA
+programmer wrote \code{if} and does not.
+\end{keypoint}
+
+\FloatBarrier
+
+
+\section{Where the vector analogy breaks}
+\label{sec:ch3-breaks}
+
+Treating a warp as a $32$-wide vector register is a good first
+approximation and a bad second one. Three differences are structural rather
+than incidental, and \cref{tab:ch3-analogy-breaks} states them together.
+
+\begin{table}[tbp]
+\centering
+\caption[Three structural differences between a warp and a vector register]{Three structural differences between a warp and a vector register.
+Each one has a chapter of consequences later in the paper, and together they
+explain why GPU performance analysis cannot simply reuse vector-machine
+intuition even though the datapaths are similar.}
+\label{tab:ch3-analogy-breaks}
+\small
+\begin{tabularx}{\linewidth}{@{}l *{3}{>{\raggedright\arraybackslash}X}@{}}
+\toprule
+& \textbf{Vector machine} & \textbf{\simt{} warp} & \textbf{Consequence} \\
+\midrule
+Memory access
+  & pattern declared in the instruction as base and stride
+  & 32 independent addresses computed per lane at run time
+  & behaviour is data-dependent; see \cref{ch:memory} \\
+\addlinespace[2pt]
+The mask
+  & architectural register, readable and writable
+  & hardware state, observable only through vote and ballot primitives
+  & divergence is invisible in source; see \cref{ch:divergence} \\
+\addlinespace[2pt]
+Latency hiding
+  & pipeline depth within one long vector operation, plus chaining
+  & many resident warps interleaved by the scheduler
+  & occupancy replaces vector length; see \cref{ch:sm} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\emph{Memory behaviour is discovered, not declared.} A vector load carries
+its stride, so the memory system knows the whole access pattern before it
+services the first element. A warp load carries thirty-two addresses that
+happen to be whatever the lanes computed. The addresses may form a perfect
+unit-stride run, in which case the coalescer merges them into the minimum
+number of transactions, or they may be arbitrary, in which case they do not.
+The performance of a single load instruction therefore depends on the values
+in the address registers, which is not a property any vector machine has.
+This is the topic of \cref{ch:memory}.
+
+\emph{The mask is not architectural state the programmer can name.} On AVX-512
+the mask sits in \code{k1} and can be read, written, popcounted and branched
+on. In \simt{} it is maintained by hardware, and the only architectural
+window onto it is the family of vote and ballot primitives ---
+\code{\_\_activemask}, \code{\_\_ballot\_sync}, \code{\_\_all\_sync} ---
+which return a snapshot of which lanes are converged at the point of the call
+\citep{nvidia_cuda_guide}. Those primitives exist precisely because the mask
+is otherwise unobservable, and the fact that they had to be added is
+evidence that hiding the mask has a cost in expressiveness. It also means the
+compiler cannot reason about the mask the way an auto-vectoriser can, because
+by the time the mask exists the compiler is no longer running.
+\cref{lst:ch3-ballot} shows the idiom by which a kernel can nevertheless
+recover the population count of its own active mask, which is the closest a
+\simt{} program comes to reading a \code{k} register.
+
+\begin{lstlisting}[language=CUDA, caption={The only architectural window onto
+the hardware mask. A ballot returns one bit per lane and a population count
+turns it into a divergence measurement, so a \simt{} program can observe its
+own mask but cannot set it; the asymmetry with a packed \simd{} mask register,
+which is both readable and writable, is what makes divergence a diagnosable
+rather than a controllable property.}, label={lst:ch3-ballot}]
+__global__ void measure_divergence(const float *x, int *active, int n)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned full = __activemask();          /* who is here at all */
+
+  if (i < n && x[i] < 0.0f) {
+    /* Inside the then arm the mask has narrowed. A ballot over the
+       lanes that reached here reports exactly which ones did, and popc
+       turns that into the numerator of the utilisation formula. */
+    unsigned taken = __ballot_sync(full, true);
+    if ((threadIdx.x & 31) == 0)
+      active[i >> 5] = __popc(taken);      /* 1..32, never 0 */
+  }
+}
+\end{lstlisting}
+
+\emph{Latency is hidden by multithreading, not by pipeline depth.} A vector
+machine tolerates functional-unit latency by having $VL$ independent
+elements queued behind each other in one deep pipeline, and tolerates memory
+latency by chaining and by a decoupled access unit
+\citep{smith1982decoupled}. A \simt{} core tolerates both by keeping many
+warps resident and switching among them on every issue slot, which is
+hardware multithreading in the sense of \bca{12.4.8} and of
+\citet{tullsen1995smt}, applied at a scale where it becomes the primary
+latency-hiding mechanism rather than a secondary one.
+\cref{fig:ch3-latency-hiding} contrasts the two. The consequence is that the
+tuning parameter is the number of resident warps rather than the vector
+length, and \cref{ch:sm} is about the register-file and scheduler structures
+that make a large number of resident warps possible.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  % vector machine
+  \node[hdr, anchor=west] at (0,3.9) {vector machine: one long operation, deep pipeline};
+  \draw[timeaxis] (0.1,3.0) -- (13.6,3.0);
+  \node[note, anchor=west] at (13.7,3.0) {time};
+  \foreach \i in {0,...,19} {
+    \node[warmcell, minimum size=4.4mm] at ({0.45+\i*0.47},3.35) {};
+  }
+  \node[note, anchor=west, text width=44mm] at (10.0,3.5)
+    {one instruction keeps the unit\\ busy for $VL$ cycles};
+
+  % simt machine
+  \node[hdr, anchor=west] at (0,2.35) {\simt{} core: many resident warps, interleaved};
+  \draw[timeaxis] (0.1,0.35) -- (13.6,0.35);
+  \node[note, anchor=west] at (13.7,0.35) {time};
+
+  % warp 0
+  \node[lbl, anchor=east] at (-0.05,1.85) {warp 0};
+  \node[warmcell, minimum size=4.4mm] at (0.45,1.85) {};
+  \foreach \i in {1,...,7} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},1.85) {}; }
+  \node[warmcell, minimum size=4.4mm] at ({0.45+8*0.47},1.85) {};
+  \foreach \i in {9,...,19} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},1.85) {}; }
+
+  % warp 1
+  \node[lbl, anchor=east] at (-0.05,1.35) {warp 1};
+  \node[inactivecell, minimum size=4.4mm] at (0.45,1.35) {};
+  \node[warmcell, minimum size=4.4mm] at ({0.45+0.47},1.35) {};
+  \foreach \i in {2,...,8} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},1.35) {}; }
+  \node[warmcell, minimum size=4.4mm] at ({0.45+9*0.47},1.35) {};
+  \foreach \i in {10,...,19} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},1.35) {}; }
+
+  % warp 2
+  \node[lbl, anchor=east] at (-0.05,0.85) {warp 2};
+  \foreach \i in {0,1} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},0.85) {}; }
+  \node[warmcell, minimum size=4.4mm] at ({0.45+2*0.47},0.85) {};
+  \foreach \i in {3,...,9} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},0.85) {}; }
+  \node[warmcell, minimum size=4.4mm] at ({0.45+10*0.47},0.85) {};
+  \foreach \i in {11,...,19} { \node[inactivecell, minimum size=4.4mm] at ({0.45+\i*0.47},0.85) {}; }
+
+  \node[note, anchor=west, text width=44mm] at (10.0,1.35)
+    {each warp issues rarely; the\\ unit is busy because there\\
+     are many of them};
+\end{tikzpicture}
+\caption[The same functional unit is kept busy by two different mechanisms: a vector machine fills\,\ldots]{The same functional unit is kept busy by two different mechanisms:
+a vector machine fills it with $VL$ independent elements of one instruction,
+whereas a \simt{} core fills it with single instructions from many resident
+warps, so the analogue of a long vector is occupancy and the tuning knob is
+the number of warps rather than the vector length.}
+\label{fig:ch3-latency-hiding}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption[A dictionary between the three vocabularies, which is worth keeping in view because the GPU\,\ldots]{A dictionary between the three vocabularies, which is worth keeping
+in view because the GPU literature reuses vector-machine words for structures
+that are not quite the same thing. Reading down the \simt{} column, every
+entry that a vector programmer would have written in software has become a
+hardware mechanism, and every one of those mechanisms is invisible from the
+source.}
+\label{tab:ch3-dictionary}
+\small
+\begin{tabularx}{\linewidth}{@{}*{3}{>{\raggedright\arraybackslash}X}@{}}
+\toprule
+\textbf{Vector machine} & \textbf{Packed \simd{}} & \textbf{\simt{}} \\
+\midrule
+vector length register $VL$
+  & width fixed in the instruction encoding
+  & warp size, a hardware constant \\
+\addlinespace[2pt]
+vector register, $VL$ elements
+  & 128-, 256- or 512-bit packed register
+  & 32 private register slices, one per lane \\
+\addlinespace[2pt]
+mask register \code{VM}, readable and writable
+  & mask register \code{k}, readable and writable
+  & hardware active mask, readable only via ballot \\
+\addlinespace[2pt]
+strip-mined outer loop
+  & main loop plus scalar tail
+  & grid dimensions plus a bounds predicate \\
+\addlinespace[2pt]
+base and stride in the load instruction
+  & contiguous load plus shuffles
+  & 32 independent lane addresses plus a coalescer \\
+\addlinespace[2pt]
+chaining and pipeline depth
+  & out-of-order execution of the host core
+  & many resident warps, switched per issue slot \\
+\addlinespace[2pt]
+recompile or reset $VL$ for a wider machine
+  & rewrite the kernel for a wider machine
+  & unchanged source and binary \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The productive reading}
+
+Having insisted on the differences, we should record the reading that is most
+useful in practice. \citet{volkov2008benchmarking} argued that a GPU is
+profitably understood as a multithreaded multicore machine whose cores are
+vector units, and that dense linear algebra should be tuned for it the way
+one tunes for a vector machine: keep long streams of independent work in
+flight, block for the register file rather than only for cache, and treat the
+per-thread register allocation as the innermost tile of the computation.
+
+That reading is not in tension with \cref{tab:ch3-analogy-breaks}. It says
+that once a kernel has been written so that its warps do not diverge and its
+addresses coalesce --- once, in other words, the two prices in
+\cref{sec:ch3-simt} have been paid --- the machine that remains behaves like
+a vector unit, and vector-machine reasoning predicts its performance. This is
+exactly why the optimisation sequence of \cref{ch:sgemm} is intelligible
+rather than empirical: register blocking works there because each thread is
+holding an accumulator tile in its private register slice, which is the
+\simt{} spelling of keeping a vector register resident across the inner loop.
+The remaining chapters take the two prices in turn, \cref{ch:divergence} for
+the mask and \cref{ch:memory} for the addresses, and then
+\cref{ch:cuda} shows how the programming model exposes enough of the
+hardware to pay them.
+
+\FloatBarrier

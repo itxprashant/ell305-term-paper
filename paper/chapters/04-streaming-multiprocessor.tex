@@ -1,0 +1,1538 @@
+% ---------------------------------------------------------------------------
+% Chapter 4 -- The streaming multiprocessor           budget: 20 pages
+% ---------------------------------------------------------------------------
+\chapter{The Streaming Multiprocessor}
+\label{ch:sm}
+
+\textbookmap{Primary: \bcaapp{B}, \bca{B.2.2}, \bca{B.3}, \bca{B.4}. Secondary: \bca{12.3}, \bca{12.4.8}.}
+
+The previous chapter argued that \simt{} is a bargain: the machine issues one
+instruction for thirty-two lanes and, in exchange, withdraws the guarantee
+that each lane may follow its own control path. This chapter looks at the
+structure that collects the proceeds. The streaming multiprocessor is the unit
+that is replicated to build a GPU, and it is best understood not as a core but
+as a resource-allocation machine. It owns a fixed number of warp slots, a
+fixed number of registers and a fixed quantity of on-chip scratchpad, and it
+hands those out to thread blocks at launch time. Nothing about the datapath is
+subtle; almost everything interesting about programming the machine follows
+from the allocator.
+
+The organising claim of the chapter is therefore quantitative. Occupancy,
+registers per thread and \smem{} per block are not three independent tuning
+knobs but three currencies that the allocator exchanges at a fixed, published
+rate. A kernel that wants more of one must surrender some of another, and the
+exchange is integral: registers are allocated in blocks, blocks are allocated
+whole, and a demand that exceeds a ceiling by one unit costs a whole
+allocation. Tuning a kernel is consequently not a continuous optimisation but
+the solution of a small integer programme with three constraints, and
+\cref{sec:ch4-occupancy} works that programme out in full for one compute
+capability whose limits we can cite. \Cref{sec:ch4-not-objective} then shows
+why the obvious objective function --- maximise occupancy --- is the wrong one,
+and states the design rule that the measured study in \cref{ch:sgemm} exists to
+test.
+
+\begin{keypoint}{The multiprocessor as an allocator}
+A multiprocessor of compute capability 7.0 publishes 64 warp slots, 65{,}536
+32-bit registers and up to 96\,KB of \smem{} \citep{nvidia_cuda_guide,
+nvidia_volta_whitepaper}. Dividing the second and third by the first two gives
+the exchange rate directly: at full occupancy a thread may own
+$65{,}536 / 2048 = 32$ registers and $98{,}304 / 2048 = 48$ bytes of \smem{},
+and not one more. Every optimisation in \cref{ch:sgemm} is a decision about how
+far to overdraw that account.
+\end{keypoint}
+
+\section{The replicated tile}
+\label{sec:ch4-replicated-tile}
+
+A GPU is built by stamping out one moderately complex tile many times rather
+than by scaling one large core. Three reasons converge on that decision, and
+only the third is specific to graphics.
+
+The first is verification cost. A design team validates one multiprocessor and
+then instantiates it; the incremental verification cost of the twentieth copy
+is close to zero, whereas widening a single core's issue window raises the
+number of interacting cases superlinearly. The second is wire length. Operand
+bypass networks, register-file ports and scheduler selection logic all grow
+faster than linearly in the number of instructions in flight, and the physical
+distance an operand must travel grows with the area it must cross. Replication
+keeps every wire short by construction, because no structure inside a tile ever
+has to reach across the die. The third reason is that the programming model has
+already conceded the point. A CUDA grid is a set of thread blocks with no
+guaranteed execution order and no inter-block synchronisation primitive within a
+kernel launch, so a block may legally be run on any multiprocessor, at any
+time, in any order \citep{nickolls2008scalable, nvidia_cuda_guide}. This is the
+scalability argument the prescribed text makes in \bca{B.4}
+\citep{sarangi2022bca}: because the abstraction promises independence, the
+hardware is free to schedule blocks onto however many tiles the product happens
+to contain, and the same binary runs on a laptop part with a handful of
+multiprocessors and a datacentre part with over a hundred.
+
+\Cref{fig:ch4-block-dispatch} draws that consequence. A grid of twelve blocks
+placed on a four-tile device and on an eight-tile device produces the same
+result in three dispatch waves and two respectively, with no recompilation and
+no change to the kernel source, because nothing in the source ever named a
+tile. The property is stronger than it looks: it is what allows the vendor to
+treat the multiprocessor count as a product-differentiation parameter, and it
+is the reason a chapter about one tile is a chapter about the whole machine.
+The corresponding weakness is equally direct. Since blocks are independent and
+may be scheduled in any order, a kernel cannot make one block wait for another
+within a launch, so any algorithm requiring global synchronisation must break
+into multiple launches --- a cost that \cref{ch:cuda} takes up.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=0.85, transform shape]
+  % four-SM device
+  \node[hdr, anchor=west] at (0,3.0) {four-tile device: three waves};
+  \foreach \i/\x in {0/0.0, 1/1.75, 2/3.5, 3/5.25}{
+    \node[blk, minimum width=1.5cm, minimum height=5mm] at (\x+0.75,2.45) {\sm{}~\i};
+  }
+  \foreach \w/\y in {0/1.85, 1/1.25, 2/0.65}{
+    \foreach \i/\x in {0/0.0, 1/1.75, 2/3.5, 3/5.25}{
+      \node[okblk, minimum width=1.5cm, minimum height=4.5mm]
+        at (\x+0.75,\y) {\scriptsize block};
+    }
+    \node[note, anchor=east] at (-0.15,\y) {wave \w};
+  }
+  \draw[timeaxis] (-0.55,2.1) -- (-0.55,0.4);
+
+  % eight-SM device
+  \node[hdr, anchor=west] at (7.6,3.0) {eight-tile device: two waves};
+  \foreach \i/\x in {0/7.6, 1/8.5, 2/9.4, 3/10.3, 4/11.2, 5/12.1, 6/13.0, 7/13.9}{
+    \node[blk, minimum width=0.8cm, minimum height=5mm, font=\sffamily\tiny]
+      at (\x+0.4,2.45) {\sm{}~\i};
+  }
+  \foreach \w/\y in {0/1.85, 1/1.25}{
+    \foreach \i/\x in {0/7.6, 1/8.5, 2/9.4, 3/10.3, 4/11.2, 5/12.1, 6/13.0, 7/13.9}{
+      \node[okblk, minimum width=0.8cm, minimum height=4.5mm, font=\sffamily\tiny]
+        at (\x+0.4,\y) {blk};
+    }
+  }
+  \foreach \i/\x in {4/11.2, 5/12.1, 6/13.0, 7/13.9}{
+    \node[idleblk, minimum width=0.8cm, minimum height=4.5mm, font=\sffamily\tiny]
+      at (\x+0.4,1.25) {idle};
+  }
+  \node[note, anchor=north west] at (0,0.25)
+    {The same twelve-block grid, the same binary. Only the number of dispatch
+     waves changes; the four grey slots are the tail of a grid that does not
+     divide the tile count.};
+\end{tikzpicture}
+\caption[Because a grid's blocks are independent by definition, the block scheduler may place them\,\ldots]{Because a grid's blocks are independent by definition
+\citep{nvidia_cuda_guide}, the block scheduler may place them on whatever
+number of tiles a product happens to have, and the same binary scales without
+recompilation. The grey slots show the cost of the same promise: a grid whose
+block count does not divide the tile count leaves a partial final wave, so
+achieved throughput is a sawtooth in grid size rather than a smooth function of
+it.}
+\label{fig:ch4-block-dispatch}
+\end{figure}
+
+The tile that started this lineage is described in the Tesla paper
+\citep{lindholm2008tesla} and reproduced in \bca{B.3}. Its multiprocessor,
+drawn in \cref{fig:ch4-tesla-sm}, contains eight scalar processor cores, two
+special function units for transcendentals and interpolation, a multithreaded
+instruction unit that fetches and issues on behalf of every resident warp, an
+instruction cache, a read-only constant cache, and 16\,KB of \smem{} shared by
+all threads of a block. The proportions are worth noting because they set the
+pattern that survives to the present day: one instruction issue path, several
+kinds of arithmetic unit, and two levels of local storage, one of which is
+managed by the programmer.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  \draw[draw=simtgray, rounded corners=3pt, fill=shade!60]
+    (-0.35,0.55) rectangle (10.55,-4.95);
+  \node[hdr, anchor=north west] at (-0.25,0.45) {Tesla-era multiprocessor};
+
+  \node[memblk, minimum width=2.5cm] (icache) at (1.25,-0.55) {instruction cache};
+  \node[ctrlblk, minimum width=3.4cm] (miu)   at (5.25,-0.55) {multithreaded\\instruction unit};
+  \node[memblk, minimum width=2.5cm] (ccache) at (8.95,-0.55) {constant cache};
+
+  \foreach \i/\x in {0/0.6, 1/1.85, 2/3.1, 3/4.35, 4/5.6, 5/6.85, 6/8.1, 7/9.35}{
+    \node[alublk, minimum width=1.05cm, minimum height=9mm] (sp\i) at (\x,-2.15) {SP\\\i};
+  }
+  \node[alublk, minimum width=2.1cm, minimum height=9mm] (sfu0) at (2.5,-3.25) {SFU};
+  \node[alublk, minimum width=2.1cm, minimum height=9mm] (sfu1) at (7.5,-3.25) {SFU};
+
+  \node[memblk, minimum width=10.2cm, minimum height=8mm] (smem) at (5.1,-4.4)
+    {shared memory, 16\,KB};
+
+  \draw[ctrlflow] (miu.south) -- (5.25,-1.55);
+  \foreach \i in {0,1,2,3,4,5,6,7}{ \draw[ctrlflow, opacity=0.6] (5.25,-1.55) -- (sp\i.north); }
+  \draw[dataflow] (smem.north) -- (2.5,-3.72);
+  \draw[dataflow] (smem.north) -- (7.5,-3.72);
+  \draw[flow] (icache.east) -- (miu.west);
+  \draw[flow] (ccache.west) -- (miu.east);
+\end{tikzpicture}
+\caption[The Tesla-era multiprocessor of, also the subject of \bca{B.3}, already contains every\,\ldots]{The Tesla-era multiprocessor of \citet{lindholm2008tesla}, also the
+subject of \bca{B.3}, already contains every structural element of a modern
+tile: a single instruction issue path shared by all resident warps
+(\textcolor{simtpurple}{purple}), two classes of arithmetic unit
+(\textcolor{simtorange!85!black}{orange}), and two levels of local storage
+(\textcolor{simtblue!80!black}{blue}) of which the scratchpad is explicitly
+programmer-managed. What changes over the following fifteen years is the
+multiplicity of each element, not the inventory.}
+\label{fig:ch4-tesla-sm}
+\end{figure}
+
+\Cref{tab:ch4-gen-datapath,tab:ch4-gen-limits} trace that multiplicity through
+seven generations. The two tables are deliberately separated, because they
+contain different kinds of fact. The datapath widths in
+\cref{tab:ch4-gen-datapath} are per-product configuration: a vendor may ship a
+graphics part and a datacentre part in the same generation with different
+numbers of double-precision units, different multiprocessor counts and
+different clocks. The limits in \cref{tab:ch4-gen-limits} are architectural
+guarantees attached to a compute capability. A programmer may branch on them,
+allocate against them, and expect them to hold on every product that reports
+that capability \citep{nvidia_cuda_guide}. The distinction matters for the rest
+of the chapter: the integer programme of \cref{sec:ch4-occupancy} is built
+entirely out of the second kind of number.
+\Cref{tab:ch4-guarantees} states the classification explicitly, because getting
+it wrong is a portability bug rather than a performance bug. A kernel that
+assumes 64 warp slots because it was developed on Volta is simply incorrect on
+Turing, which publishes 32 \citep{nvidia_turing_whitepaper}; a kernel that
+assumes 64 FP32 lanes per multiprocessor is not incorrect anywhere, but its
+performance model is wrong on Hopper, which has 128
+\citep{nvidia_hopper_whitepaper}.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Datapath and issue resources per multiprocessor across seven generations]{Datapath and issue resources per multiprocessor across seven
+generations. Every quantity in this table is per-product configuration rather
+than an architectural guarantee, so a kernel must discover it at run time
+instead of assuming it; note in particular that the number of FP32 lanes per
+multiprocessor is not monotone in time, because Turing traded lanes for tensor
+and integer units.}
+\label{tab:ch4-gen-datapath}
+\begin{tabular}{@{}llrrrl@{}}
+\toprule
+Architecture & Part & FP32 & Part- & Warp & Source \\
+             &      & lanes & itions & sched. & \\
+\midrule
+Tesla (2006)  & G80    & 8   & 1 & 1 & \citep{lindholm2008tesla} \\
+Fermi (2010)  & GF100  & 32  & 2 & 2 & \citep{nvidia_fermi_whitepaper} \\
+Kepler (2012) & GK110  & 192 & 4 & 4 & \citep{nvidia_kepler_whitepaper} \\
+Volta (2017)  & GV100  & 64  & 4 & 4 & \citep{nvidia_volta_whitepaper, choquette2018volta} \\
+Turing (2018) & TU102  & 64  & 4 & 4 & \citep{nvidia_turing_whitepaper} \\
+Ampere (2020) & GA100  & 64  & 4 & 4 & \citep{nvidia_ampere_whitepaper, choquette2021a100} \\
+Hopper (2022) & GH100  & 128 & 4 & 4 & \citep{nvidia_hopper_whitepaper, choquette2023hopper} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Published per-multiprocessor resource limits by compute capability]{Published per-multiprocessor resource limits by compute capability.
+Unlike \cref{tab:ch4-gen-datapath}, every entry here is an architectural
+guarantee that a kernel may allocate against, which is why these are the only
+numbers used in the occupancy derivation of \cref{sec:ch4-occupancy}. Two
+limits are not monotone: Turing halves the warp slots of Volta, and the
+register file has been frozen at 65{,}536 entries since Kepler while the
+scratchpad has grown almost fourfold.}
+\label{tab:ch4-gen-limits}
+\begin{tabular}{@{}llrrrrrl@{}}
+\toprule
+Architecture & CC & Warps & Blocks & Regs & Regs & \smem{} & Source \\
+             &    & /\sm{} & /\sm{} & /\sm{} & /thread & /\sm{} & \\
+\midrule
+Tesla  & 1.0 & 24 & 8  & 8\,192  & 124 & 16\,KB  & \citep{nvidia_cuda_guide, lindholm2008tesla} \\
+Fermi  & 2.0 & 48 & 8  & 32\,768 & 63  & 48\,KB  & \citep{nvidia_fermi_whitepaper} \\
+Kepler & 3.5 & 64 & 16 & 65\,536 & 255 & 48\,KB  & \citep{nvidia_kepler_whitepaper} \\
+Volta  & 7.0 & 64 & 32 & 65\,536 & 255 & 96\,KB  & \citep{nvidia_volta_whitepaper} \\
+Turing & 7.5 & 32 & 16 & 65\,536 & 255 & 64\,KB  & \citep{nvidia_turing_whitepaper} \\
+Ampere & 8.0 & 64 & 32 & 65\,536 & 255 & 164\,KB & \citep{nvidia_ampere_whitepaper} \\
+Hopper & 9.0 & 64 & 32 & 65\,536 & 255 & 228\,KB & \citep{nvidia_hopper_whitepaper} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Which multiprocessor quantities may be relied upon and which must be discovered]{Which multiprocessor quantities may be relied upon and which must be
+discovered. Confusing the two rows of this table produces different kinds of
+defect: assuming a limit that a compute capability does not publish is a
+correctness bug, whereas assuming a datapath width is only a modelling error.
+The last group is neither, being a property of the toolkit's allocator rather
+than of the silicon.}
+\label{tab:ch4-guarantees}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.4cm}
+                 >{\raggedright\arraybackslash}p{5.0cm}
+                 >{\raggedright\arraybackslash}p{3.6cm}@{}}
+\toprule
+Kind & Quantities & Fixed by \\
+\midrule
+Architectural guarantee & warp size; warps, threads and blocks per \sm{};
+registers per \sm{}, per block and per thread; \smem{} per \sm{} and per block
+& compute capability \citep{nvidia_cuda_guide} \\
+\addlinespace
+Per-product configuration & FP32, INT32, FP64 and tensor units per \sm{};
+number of \sm{}s; clock; L2 capacity; memory bandwidth & the product, queried at
+run time \citep{nvidia_cuda_guide} \\
+\addlinespace
+Allocator convention & register allocation unit; \smem{} allocation unit; warp
+allocation granularity & the toolkit's occupancy model
+\citep{nvidia_best_practices} \\
+\addlinespace
+Measured, not published & instruction latencies; register bank count; operand
+reuse; cache line sizes & one measured chip
+\citep{jia2018volta, wong2010demystifying} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Inside a modern multiprocessor: partitioned schedulers}
+\label{sec:ch4-partitions}
+
+From Volta onward the multiprocessor is not one scheduler with a wide datapath
+but four largely independent processing blocks, each owning an L0 instruction
+cache, one warp scheduler, one dispatch unit, a quarter of the register file
+and its own arithmetic units \citep{choquette2018volta,
+nvidia_volta_whitepaper}. \Cref{fig:ch4-modern-sm} draws the whole tile and
+\cref{fig:ch4-processing-block} draws one partition in detail.
+
+Partitioning is a physical-design decision with a scheduling consequence. The
+selection logic of a warp scheduler must, every cycle, examine the state of
+every warp it owns and choose one that is ready; the cost of that comparison
+grows with the number of candidates. Splitting 64 warp slots across four
+schedulers leaves each scheduler choosing among 16, which keeps the selection
+tree shallow enough to resolve in a single cycle. The register file is
+partitioned for the same reason at a lower level: an operand read must travel
+from a storage array to a functional unit, and if the array serving a
+partition's arithmetic units is physically adjacent to them, the read crosses a
+short local wire instead of a bus spanning the tile. The cost of the
+arrangement is that a warp is bound to a partition for its lifetime and can use
+only that partition's registers and units, so a kernel that leaves one
+partition idle cannot borrow its arithmetic. The benefit is that the converse
+also holds: a warp stalled in one quadrant cannot stall the other three.
+
+\Cref{tab:ch4-partition} divides the multiprocessor's published totals by four
+to obtain what one partition actually owns, and one of those quotients has a
+consequence worth drawing out. A partition of a compute-capability-7.0
+multiprocessor has 16 FP32 lanes, but a warp is 32 threads wide, so a single
+FP32 warp instruction occupies its pipeline for two clocks. The scheduler can
+therefore issue at most one FP32 instruction every other cycle, and a partition
+needs a minimum of two eligible warps --- not one --- merely to keep its
+principal arithmetic pipeline busy, quite apart from any question of memory
+latency. On Hopper, with 32 FP32 lanes per partition, that floor drops back to
+one \citep{nvidia_hopper_whitepaper}. This is the smallest instance of the
+chapter's general pattern: a resource limit and a datapath width interact to
+produce a minimum useful occupancy, and the minimum is a derived quantity rather
+than a published one.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[What one processing block of a compute-capability-7.0 multiprocessor owns, obtained by\,\ldots]{What one processing block of a compute-capability-7.0 multiprocessor
+owns, obtained by dividing the published per-multiprocessor totals by four. The
+last row is the reason the table is here: because a warp is twice as wide as the
+FP32 pipeline, one eligible warp per partition cannot saturate that pipeline, so
+even a purely arithmetic kernel with no memory traffic has a non-trivial
+occupancy floor.}
+\label{tab:ch4-partition}
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Resource & Per \sm{} & Per partition & Provenance \\
+\midrule
+Warp slots            & 64      & 16     & derived \citep{nvidia_cuda_guide} \\
+32-bit registers      & 65\,536 & 16\,384 & derived \citep{nvidia_volta_whitepaper} \\
+Register file bytes   & 256\,KiB & 64\,KiB & derived \\
+FP32 lanes            & 64      & 16     & \citep{nvidia_volta_whitepaper} \\
+INT32 lanes           & 64      & 16     & \citep{nvidia_volta_whitepaper} \\
+FP64 lanes            & 32      & 8      & \citep{nvidia_volta_whitepaper} \\
+Tensor cores          & 8       & 2      & \citep{nvidia_volta_whitepaper} \\
+Warp schedulers       & 4       & 1      & \citep{choquette2018volta} \\
+\addlinespace
+Clocks per FP32 warp instruction & --- & 2 & derived, $32/16$ \\
+Eligible warps to saturate FP32  & --- & 2 & derived \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  \draw[draw=simtgray, rounded corners=3pt, fill=shade!50]
+    (-0.4,1.5) rectangle (13.6,-8.7);
+  \node[hdr, anchor=north west] at (-0.3,1.4) {Streaming multiprocessor (compute capability 7.0)};
+
+  \node[memblk, minimum width=13.2cm, minimum height=6mm] at (6.6,0.6)
+    {L1 instruction cache};
+
+  \foreach \i/\x/\y in {0/0.0/0.05, 1/6.9/0.05, 2/0.0/-3.75, 3/6.9/-3.75}{
+    \draw[draw=simtgray!70, rounded corners=2pt, fill=white]
+      (\x,\y-0.15) rectangle (\x+6.3,\y-3.6);
+    \node[note, anchor=north west] at (\x+0.08,\y-0.18) {processing block \i};
+    \node[ctrlblk, minimum width=2.8cm, minimum height=5mm] at (\x+1.65,\y-0.75)
+      {L0 instruction cache};
+    \node[ctrlblk, minimum width=2.8cm, minimum height=5mm] at (\x+4.65,\y-0.75)
+      {warp scheduler, 16 slots};
+    \node[ctrlblk, minimum width=5.9cm, minimum height=5mm] at (\x+3.15,\y-1.35)
+      {dispatch unit, 32 threads/clock};
+    \node[memblk, minimum width=5.9cm, minimum height=5mm] at (\x+3.15,\y-1.95)
+      {register file, 16{,}384 $\times$ 32-bit (64\,KB)};
+    \foreach \j/\lab in {0/{FP32\\$\times 16$}, 1/{INT32\\$\times 16$},
+                         2/{FP64\\$\times 8$}, 3/{tensor\\$\times 2$}}{
+      \node[alublk, minimum width=1.35cm, minimum height=8mm]
+        at (\x+0.85+\j*1.5,\y-2.7) {\lab};
+    }
+    \node[alublk, minimum width=2.8cm, minimum height=5mm] at (\x+1.65,\y-3.3) {8 LD/ST};
+    \node[alublk, minimum width=2.8cm, minimum height=5mm] at (\x+4.65,\y-3.3) {4 SFU};
+  }
+
+  \node[memblk, minimum width=13.2cm, minimum height=7mm] at (6.6,-7.85)
+    {128\,KB unified data cache and \smem{} (carveout configurable)};
+  \node[netblk, minimum width=13.2cm, minimum height=5mm] at (6.6,-8.42)
+    {to L2 and off-chip memory};
+
+  \draw[ctrlflow] (6.6,0.3) -- (6.6,-0.05);
+  \draw[dataflow] (3.15,-7.35) -- (3.15,-7.6);
+  \draw[dataflow] (10.05,-7.35) -- (10.05,-7.6);
+\end{tikzpicture}
+\caption[A compute-capability-7.0 multiprocessor is four near-independent processing blocks under\,\ldots]{A compute-capability-7.0 multiprocessor is four near-independent
+processing blocks under one instruction cache and over one unified data cache,
+so the tile has four issue paths, not one. Because each block owns a quarter of
+the register file and its own scheduler, a warp stalled in one quadrant cannot
+idle the other three; the price is that a warp is bound to its partition and
+cannot borrow the arithmetic units of a neighbour. Parameters from
+\citep{nvidia_volta_whitepaper, choquette2018volta}.}
+\label{fig:ch4-modern-sm}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  \draw[draw=simtgray, rounded corners=3pt, fill=shade!50]
+    (-0.3,0.6) rectangle (11.3,-5.5);
+  \node[hdr, anchor=north west] at (-0.2,0.5) {One processing block};
+
+  \node[memblk, minimum width=2.6cm] (l0) at (1.1,-0.5) {L0 instruction\\cache};
+  \node[ctrlblk, minimum width=3.4cm] (sched) at (5.0,-0.5)
+    {warp scheduler\\16 warp slots + scoreboard};
+  \node[ctrlblk, minimum width=2.6cm] (disp) at (9.0,-0.5) {dispatch\\1 instr./clock};
+
+  \node[memblk, minimum width=2.0cm, minimum height=1.5cm] (bank0) at (1.4,-2.4)
+    {register\\bank 0};
+  \node[memblk, minimum width=2.0cm, minimum height=1.5cm] (bank1) at (3.7,-2.4)
+    {register\\bank 1};
+  \node[ctrlblk, minimum width=2.4cm, minimum height=1.5cm] (oc) at (6.4,-2.4)
+    {operand\\collector\\+ reuse cache};
+  \node[alublk, minimum width=2.4cm, minimum height=1.5cm] (units) at (9.3,-2.4)
+    {FP32 / INT32\\FP64 / tensor\\pipelines};
+
+  \node[memblk, minimum width=4.4cm] (mio) at (2.55,-4.3) {MIO queue\\(\smem{}, LD/ST)};
+  \node[alublk, minimum width=2.4cm] (sfu) at (6.4,-4.3) {SFU};
+  \node[netblk, minimum width=2.4cm] (rb) at (9.3,-4.3) {result bus};
+
+  \draw[ctrlflow] (l0.east) -- (sched.west);
+  \draw[ctrlflow] (sched.east) -- (disp.west);
+  \draw[ctrlflow] (disp.south) -- (9.0,-1.1);
+  \draw[dataflow] (bank0.east) -- (bank1.west);
+  \draw[dataflow] (bank1.east) -- (oc.west);
+  \draw[dataflow] (oc.east) -- (units.west);
+  \draw[dataflow] (units.south) -- (rb.north);
+  \draw[dataflow] (rb.west) -- (sfu.east);
+  \draw[dataflow] (sfu.west) -- (mio.east);
+  \draw[dataflow] (mio.north) -- (2.55,-3.15);
+  \node[note, anchor=north west] at (-0.2,-5.05)
+    {Bank structure, the operand collector and the reuse cache are\\
+     inferred from microbenchmarks, not published \citep{jia2018volta}.};
+\end{tikzpicture}
+\caption[Within a partition the scheduler, the register banks, the operand collector and the\,\ldots]{Within a partition the scheduler, the register banks, the operand
+collector and the arithmetic pipelines are all physically local, which is the
+whole point of partitioning: an operand read never leaves the quadrant. The
+scheduler and dispatch structures are vendor-documented, whereas the bank count
+and the operand-reuse mechanism are properties measured on one Volta chip
+\citep{jia2018volta} and are not architectural guarantees.}
+\label{fig:ch4-processing-block}
+\end{figure}
+
+\section{The warp scheduler}
+\label{sec:ch4-warp-scheduler}
+
+A warp resident on a multiprocessor is a small state machine, drawn in
+\cref{fig:ch4-warp-fsm}. It is \emph{eligible} when its next instruction has
+all its operands and a free pipeline to go to; it is \emph{issued} in the cycle
+the scheduler selects it; it is \emph{stalled} otherwise. The interesting part
+of the design is the honesty required about that last word, because ``stalled''
+covers several unrelated conditions with different remedies.
+\Cref{tab:ch4-stall-reasons} enumerates them using the taxonomy the vendor's
+profiler reports \citep{nvidia_nsight_compute}. A warp may be waiting on a
+scoreboard entry for a long-latency memory operation; on a scoreboard entry for
+a short-latency \smem{} or special-function operation; on a barrier that its
+sibling warps have not yet reached; on the fixed latency of an arithmetic
+result that has been computed but not yet written back; on a throttle, because
+the pipeline it wants is saturated by other warps; or on instruction fetch,
+because its next instruction is not in the L0 cache. These are not
+interchangeable. Long-latency memory stalls are cured by more parallelism or
+better locality, throttles are cured by using a different pipeline or doing
+less work, and fetch stalls are cured by shrinking the inner loop or
+unrolling it less aggressively. Reading a single aggregate ``stall'' number and
+concluding that a kernel needs more warps is the most common diagnostic error
+in GPU tuning.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape, node distance=8mm]
+  \node[ctrlblk, minimum width=2.2cm] (elig) at (0,0) {eligible};
+  \node[okblk, minimum width=2.2cm] (issued) at (4.4,0) {issued};
+  \node[idleblk, minimum width=2.2cm] (notsel) at (0,-1.7) {not selected};
+  \node[badblk, minimum width=2.2cm] (stall) at (-4.4,0) {stalled};
+  \node[memblk, minimum width=2.2cm] (mem) at (-4.4,-1.7) {long scoreboard};
+  \node[memblk, minimum width=2.2cm] (bar) at (-4.4,1.7) {barrier};
+  \node[alublk, minimum width=2.2cm] (thr) at (-1.6,2.2) {throttle};
+  \node[ctrlblk, minimum width=2.2cm] (fetch) at (1.6,2.2) {no instruction};
+  \node[blk, minimum width=2.2cm] (exit) at (4.4,-1.7) {exited};
+
+  \draw[ctrlflow] (elig) -- (issued);
+  \draw[ctrlflow] (issued.south) -- (exit.north);
+  \draw[ctrlflow] (issued.south west) -- (notsel.east);
+  \draw[ctrlflow] (notsel.north) -- (elig.south);
+  \draw[ctrlflow] (stall) -- (elig);
+  \draw[ctrlflow] (mem.north) -- (stall.south);
+  \draw[ctrlflow] (bar.south) -- (stall.north);
+  \draw[ctrlflow] (thr.south west) -- (stall.north east);
+  \draw[ctrlflow] (fetch.south) |- (stall.north east);
+  \node[note, anchor=north west] at (-5.2,-2.5)
+    {A warp occupies its slot, its registers and its share of \smem{} in every
+     one of these states;\\
+     only \emph{exited} releases them, and only when every warp of its block
+     has exited.};
+\end{tikzpicture}
+\caption[The warp state machine makes the resource argument of this chapter visible: a warp holds\,\ldots]{The warp state machine makes the resource argument of this chapter
+visible: a warp holds its slot, its registers and its share of the scratchpad
+in every state including the stalled ones, and releases them only when its
+entire block retires. Stalls therefore cost issue slots but never free capacity,
+which is why over-subscribing registers hurts twice. Stall categories follow
+the profiler's taxonomy \citep{nvidia_nsight_compute}.}
+\label{fig:ch4-warp-fsm}
+\end{figure}
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Warp stall categories and their distinct remedies]{Warp stall categories and their distinct remedies. The table exists to
+argue that ``add more warps'' is the correct response to only the first row:
+throttles and fetch stalls are made worse by more resident warps, and barrier
+stalls are a load-imbalance problem inside a block. Category names follow the
+vendor profiler \citep{nvidia_nsight_compute}.}
+\label{tab:ch4-stall-reasons}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+Category & Cause & Remedy \\
+\midrule
+Long scoreboard & Waiting on a global or local memory operand. & More
+independent loads per thread, better locality, more resident warps. \\
+Short scoreboard & Waiting on \smem{} or a special-function result. & Reduce
+scratchpad round trips; keep reused values in registers. \\
+Barrier & Sibling warps have not reached \code{\_\_syncthreads}. & Balance work
+within the block; use fewer, larger warps' worth of work per barrier. \\
+Wait & Fixed arithmetic latency not yet elapsed. & Independent arithmetic in
+the same thread; unroll to expose instruction-level parallelism. \\
+Math or MIO throttle & The target pipeline is saturated by other warps. & Use a
+different pipeline, or reduce total work; more warps make this worse. \\
+No instruction & Next instruction missing from the L0 cache. & Shrink the inner
+loop; unroll less aggressively. \\
+Not selected & Eligible but another warp was chosen. & Nothing: this is the
+scheduler working as intended. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+It is worth being concrete about what a warp slot physically holds, because the
+zero-overhead switching argument below rests entirely on that inventory.
+\Cref{fig:ch4-warp-slot} lists it: a program counter, the active-lane mask $m$,
+a reconvergence stack for divergent control flow, a barrier participation bit,
+the base index of the warp's allocation in the register file, and the scoreboard
+bits recording which destination registers have writes in flight. Every one of
+these is a few bytes wide, and crucially none of them is the register contents
+themselves --- the slot holds a \emph{pointer} into the register file, not a
+copy of it. That is the whole trick. Sixty-four warp slots therefore cost a few
+kilobytes of scheduler state, while the thing they index costs the 256\,KiB
+derived in \cref{sec:ch4-register-file}.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  \node[hdr, anchor=west] at (0,1.15) {one warp slot};
+  \foreach \i/\x/\w/\lab/\sty in {
+    0/0.0/1.5/{program\\counter}/ctrlblk,
+    1/1.7/1.5/{active mask\\$m$, 32 bits}/ctrlblk,
+    2/3.4/1.9/{reconvergence\\stack pointer}/ctrlblk,
+    3/5.5/1.5/{barrier\\bit}/ctrlblk,
+    4/7.2/1.9/{register base\\index}/memblk,
+    5/9.3/1.9/{scoreboard\\bits}/ctrlblk}{
+    \node[\sty, minimum width=\w cm, minimum height=1.0cm] at (\x+\w/2,0.35) {\lab};
+  }
+  \node[memblk, minimum width=11.2cm, minimum height=8mm] (rf) at (5.6,-1.3)
+    {register file: 16{,}384 registers, indexed, never copied};
+  \draw[dataflow] (8.15,-0.2) -- (8.15,-0.9);
+  \node[note, anchor=north west] at (0,-1.85)
+    {A switch changes which slot drives the index. Nothing is written to memory,
+     so the switch costs no cycles.};
+\end{tikzpicture}
+\caption[A warp slot holds a few bytes of scheduling state and a base index into the register file\,\ldots]{A warp slot holds a few bytes of scheduling state and a base index into
+the register file, not a copy of the registers, which is exactly why a warp
+switch is free: the scheduler changes which slot drives the register-file
+address lines and no state moves. This is the mechanism of \bca{12.4.8}
+\citep{sarangi2022bca}, and the reason it scales to sixty-four contexts is that
+the expensive part --- the registers --- is never duplicated per context in the
+first place.}
+\label{fig:ch4-warp-slot}
+\end{figure}
+
+The mechanism that makes all of this pay is zero-overhead switching. When the
+scheduler passes over a stalled warp and issues a different one, nothing is
+saved and nothing is restored. Every resident thread's architectural state
+already lives in a physically distinct set of registers in the partition's
+register file, and its position in the program is already recorded in the
+warp slot, so a context switch is nothing more than a different index driven
+into the register-file address lines. This is precisely the fine-grained
+multithreading mechanism of \bca{12.4.8} \citep{sarangi2022bca}, and it is
+worth being explicit about why a CPU cannot do the same thing at the same
+scale. A CPU context switch is expensive because a CPU deliberately provisions
+only a small number of architectural register sets: the register file is sized
+for one or two threads so that it can be fast and close to the bypass network.
+Simultaneous multithreading \citep{tullsen1995smt} relaxes this by duplicating
+the architectural state a small number of times and letting instructions from
+several threads share one issue window in the same cycle, which raises
+utilisation without a switch cost --- but the multiplicity is two or four, not
+sixty-four, because each additional context taxes the rename tables, the
+load-store queues and the branch predictor of a machine built to extract
+parallelism from a single instruction stream. The GPU makes the opposite trade:
+it abandons out-of-order execution, speculation and rename entirely, spends the
+saved area on registers, and uses the resulting enormous physical register file
+to keep thousands of contexts resident. \Cref{tab:ch4-switching} states the
+contrast term by term.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Three ways to overlap a stall, compared by what they cost]{Three ways to overlap a stall, compared by what they cost. The GPU's
+zero-overhead switch is not a cleverer mechanism than simultaneous
+multithreading; it is the same idea taken to a multiplicity that only becomes
+affordable once out-of-order execution, rename and speculation have been given
+up and the saved area spent on registers.}
+\label{tab:ch4-switching}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{3.2cm}@{}}
+\toprule
+ & OS context switch & Simultaneous multithreading & \simt{} warp switch \\
+\midrule
+Contexts held in hardware & 1 per core & 2--8 \citep{tullsen1995smt} & up to 64
+warps per \sm{} \citep{nvidia_cuda_guide} \\
+State on a switch & Saved and restored through memory & None; contexts coexist
+& None; contexts coexist \\
+Switch cost & Thousands of cycles & Zero, but issue width is shared each cycle
+& Zero; a different register-file index \\
+Granularity & Scheduler quantum & Per instruction, several threads per cycle &
+Per instruction, one warp per scheduler per cycle \\
+Enabled by & Software convention & Duplicated architectural state & A register
+file sized for every resident thread \\
+Paid for with & Cache and TLB pollution & Rename, queue and predictor pressure
+& Register-file area and a fixed per-thread register budget \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{fig:ch4-issue-timeline} makes the mechanism concrete over twenty cycles
+of one scheduler with six resident warps. The pattern is characteristic: an
+initial burst in which every warp issues a long-latency load, a gap in which no
+warp is eligible and the issue slot is simply wasted, and then a steady
+round-robin in which the returning loads keep the scheduler supplied. The four
+wasted slots in the middle of the trace are exactly what additional resident
+warps would fill, and they are the reason occupancy is a metric at all.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+  \foreach \c in {1,...,20}{
+    \node[note] at (\c*0.62,0.45) {\c};
+  }
+  \node[lbl, anchor=east] at (0.25,0.45) {cycle};
+
+  % W0
+  \node[lbl, anchor=east] at (0.25,0) {W0};
+  \foreach \s [count=\c] in {activecell, memcell, memcell, memcell, memcell,
+      memcell, memcell, memcell, memcell, memcell, activecell, warmcell,
+      warmcell, warmcell, cell, cell, activecell, warmcell, warmcell, warmcell}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,0) {}; }
+  % W1
+  \node[lbl, anchor=east] at (0.25,-0.62) {W1};
+  \foreach \s [count=\c] in {cell, activecell, memcell, memcell, memcell,
+      memcell, memcell, memcell, memcell, memcell, memcell, activecell,
+      warmcell, warmcell, warmcell, cell, cell, activecell, warmcell, warmcell}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,-0.62) {}; }
+  % W2
+  \node[lbl, anchor=east] at (0.25,-1.24) {W2};
+  \foreach \s [count=\c] in {cell, cell, activecell, memcell, memcell, memcell,
+      memcell, memcell, memcell, memcell, memcell, memcell, activecell,
+      warmcell, warmcell, warmcell, cell, cell, activecell, warmcell}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,-1.24) {}; }
+  % W3
+  \node[lbl, anchor=east] at (0.25,-1.86) {W3};
+  \foreach \s [count=\c] in {cell, cell, cell, activecell, memcell, memcell,
+      memcell, memcell, memcell, memcell, memcell, memcell, memcell,
+      activecell, warmcell, warmcell, warmcell, cell, cell, activecell}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,-1.86) {}; }
+  % W4
+  \node[lbl, anchor=east] at (0.25,-2.48) {W4};
+  \foreach \s [count=\c] in {cell, cell, cell, cell, activecell, memcell,
+      memcell, memcell, memcell, memcell, memcell, memcell, memcell, memcell,
+      activecell, warmcell, warmcell, warmcell, warmcell, warmcell}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,-2.48) {}; }
+  % W5
+  \node[lbl, anchor=east] at (0.25,-3.10) {W5};
+  \foreach \s [count=\c] in {cell, cell, cell, cell, cell, activecell, memcell,
+      memcell, memcell, memcell, memcell, memcell, memcell, memcell, memcell,
+      activecell, warmcell, warmcell, warmcell, warmcell}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,-3.10) {}; }
+
+  % issue slot
+  \node[lbl, anchor=east] at (0.25,-3.95) {issued};
+  \foreach \s/\lab [count=\c] in {activecell/0, activecell/1, activecell/2,
+      activecell/3, activecell/4, activecell/5, hotcell/{}, hotcell/{},
+      hotcell/{}, hotcell/{}, activecell/0, activecell/1, activecell/2,
+      activecell/3, activecell/4, activecell/5, activecell/0, activecell/1,
+      activecell/2, activecell/3}
+    { \node[\s, minimum size=5.6mm] at (\c*0.62,-3.95) {\lab}; }
+
+  \draw[timeaxis] (0.35,-4.45) -- (12.7,-4.45);
+  \node[note, anchor=west] at (0.35,-4.85)
+    {\textcolor{simtgreen!70!black}{green} issue \quad
+     \textcolor{simtblue!70!black}{blue} waiting on memory \quad
+     \textcolor{simtorange!85!black}{orange} waiting on fixed arithmetic latency
+     \quad grey eligible, not selected \quad
+     \textcolor{simtred}{red} issue slot wasted};
+\end{tikzpicture}
+\caption[A schematic twenty-cycle trace of one warp scheduler with six resident warps, drawn from\,\ldots]{A schematic twenty-cycle trace of one warp scheduler with six resident
+warps, drawn from the state machine of \cref{fig:ch4-warp-fsm} rather than
+measured. Six warps are enough to cover the fixed arithmetic latencies from
+cycle 11 onward but not the memory latency at the start, so four issue slots
+are lost outright; those four slots, and only those, are what additional
+occupancy would recover.}
+\label{fig:ch4-issue-timeline}
+\end{figure}
+
+\section{The register file as the dominant on-chip resource}
+\label{sec:ch4-register-file}
+
+The register file of a GPU multiprocessor is large enough that CPU intuitions
+about registers stop being useful. The arithmetic is short. A
+compute-capability-7.0 multiprocessor has 65{,}536 32-bit registers
+\citep{nvidia_cuda_guide, nvidia_volta_whitepaper}; at four bytes each that is
+$65{,}536 \times 4 = 262{,}144$ bytes, or 256\,KiB of register storage per
+tile. The V100 product built from that multiprocessor has 80 of them
+\citep{nvidia_volta_whitepaper}, giving
+
+\begin{equation}
+  80 \times 256\ \text{KiB} = 20{,}480\ \text{KiB} = 20\ \text{MiB}
+  \label{eq:ch4-regfile-capacity}
+\end{equation}
+
+\noindent of aggregate register file. The same whitepaper gives that product a
+6\,MiB L2 cache, so the register file is over three times the size of the
+last-level cache, and twice the aggregate of all the L1-and-scratchpad storage
+on the die. \Cref{tab:ch4-regfile-size} lays the comparison out. For contrast,
+the architectural register state of one x86-64 hardware thread with AVX-512 is
+sixteen 64-bit general-purpose registers and thirty-two 512-bit vector
+registers, that is $16 \times 8 + 32 \times 64 = 2{,}176$ bytes
+\citep{intel_sdm}; the physical register file that backs it is larger but is
+not published. The structural point survives either way. On a CPU the register
+file is a small fast staging area in front of a large cache hierarchy; on a GPU
+it is the largest piece of on-chip memory, and the cache hierarchy is the small
+thing in front of DRAM.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Register storage compared with cache storage on one named product, derived from published\,\ldots]{Register storage compared with cache storage on one named product,
+derived from published parameters. The conclusion the reader should draw is that
+on this GPU the register file is the largest on-chip memory, exceeding the
+last-level cache by more than a factor of three, which inverts the CPU
+relationship and explains why register pressure rather than cache pressure is
+the first-order tuning concern.}
+\label{tab:ch4-regfile-size}
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Structure & Per \sm{} & $\times 80$ \sm{}s & Provenance \\
+\midrule
+Register file & 256\,KiB & 20\,MiB & derived from \citep{nvidia_volta_whitepaper} \\
+Unified L1 and \smem{} & 128\,KiB & 10\,MiB & \citep{nvidia_volta_whitepaper} \\
+L2 cache & --- & 6\,MiB & \citep{nvidia_volta_whitepaper} \\
+Registers per thread at 100\% occupancy & 32 & --- & derived, $65{,}536/2048$ \\
+Shared-memory bytes per thread at 100\% occupancy & 48 & --- & derived, $98{,}304/2048$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  bar width=16pt,
+  xlabel={on-chip storage structure},
+  ylabel={aggregate capacity (MiB)},
+  ymin=0, ymax=24,
+  symbolic x coords={register file, L1 and \smem{}, L2 cache},
+  xtick=data,
+  nodes near coords,
+  nodes near coords style={font=\sffamily\tiny},
+  every node near coord/.append style={anchor=south}
+]
+\addplot[draw=simtblue!70!black, fill=simtblue!25] coordinates {
+  (register file, 20) (L1 and \smem{}, 10) (L2 cache, 6)
+};
+\end{axis}
+\end{tikzpicture}
+\caption[On the V100 the register file is the largest on-chip memory by a factor of more than three\,\ldots]{On the V100 the register file is the largest on-chip memory by a factor
+of more than three over the last-level cache, which inverts the CPU
+relationship in which registers are a small staging area in front of a large
+cache hierarchy. The consequence for the rest of this chapter is that register
+pressure, not cache pressure, is the first-order constraint on a GPU kernel.
+Derived by \cref{eq:ch4-regfile-capacity} from the parameters published in
+\citep{nvidia_volta_whitepaper}.}
+\label{fig:ch4-storage-bars}
+\end{figure}
+
+How that array is built is not documented. Microbenchmark studies of individual
+chips report a banked organisation with a small number of banks per processing
+block, indexed by low-order register number, together with an operand collector
+that buffers reads until all source operands of an instruction have been
+gathered \citep{jia2018volta, jia2019turing, wong2010demystifying}. Two
+consequences of that structure have been measured and are worth stating as
+measured facts rather than as contracts. First, register bank conflicts: an
+instruction whose source registers fall in the same bank needs more than one
+read cycle, so on the Volta chip that \citet{jia2018volta} measured, the
+assignment of registers to numbers by the compiler perturbs throughput even
+when the instruction mix is unchanged. Second, operand reuse: the control bits
+that the assembler emits alongside each instruction carry reuse flags that let
+a small cache in front of the collector supply an operand that the previous
+instruction already read, avoiding a second bank access
+\citep{jia2018volta, jia2019turing}. The same studies place the latency of a
+dependent fused multiply--add on that chip at roughly four cycles, which is the
+number that matters for \cref{sec:ch4-not-objective}: it is the latency a
+kernel must cover with independent work, and it is short enough that a handful
+of independent accumulators per thread will cover it.
+\Cref{fig:ch4-regfile-banks} draws the structure and the conflict.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  \node[hdr, anchor=west] at (0,0.9) {no conflict};
+  \node[memblk, minimum width=1.5cm, minimum height=1.3cm] (a0) at (0.9,0) {bank 0\\\code{R4}};
+  \node[memblk, minimum width=1.5cm, minimum height=1.3cm] (a1) at (2.6,0) {bank 1\\\code{R7}};
+  \node[ctrlblk, minimum width=1.6cm, minimum height=1.3cm] (ac) at (4.5,0) {operand\\collector};
+  \node[okblk, minimum width=1.5cm, minimum height=1.3cm] (au) at (6.3,0) {FFMA\\1 cycle};
+  \draw[dataflow] (a0.east) -- (a1.west);
+  \draw[dataflow] (a1.east) -- (ac.west);
+  \draw[flow, draw=simtgreen] (ac.east) -- (au.west);
+
+  \node[hdr, anchor=west] at (7.8,0.9) {bank conflict};
+  \node[memblk, minimum width=1.5cm, minimum height=1.3cm] (b0) at (8.7,0) {bank 0\\\code{R4},\code{R6}};
+  \node[idleblk, minimum width=1.5cm, minimum height=1.3cm] (b1) at (10.4,0) {bank 1\\idle};
+  \node[ctrlblk, minimum width=1.6cm, minimum height=1.3cm] (bc) at (12.3,0) {operand\\collector};
+  \node[badblk, minimum width=1.5cm, minimum height=1.3cm] (bu) at (14.1,0) {FFMA\\2 cycles};
+  \draw[dataflow] (b0.east) -- (b1.west);
+  \draw[dataflow] (b1.east) -- (bc.west);
+  \draw[flow, draw=simtred] (bc.east) -- (bu.west);
+  \node[note, anchor=north west] at (0,-1.0)
+    {Bank count, conflict penalty and the reuse cache are measured properties of
+     particular chips \citep{jia2018volta, jia2019turing, wong2010demystifying}, not published guarantees.};
+\end{tikzpicture}
+\caption[Two source operands drawn from different register banks are collected in one pass, whereas\,\ldots]{Two source operands drawn from different register banks are collected
+in one pass, whereas two drawn from the same bank serialise, so the compiler's
+choice of register numbers changes throughput even when the instruction mix does
+not. This is a measured property of specific chips rather than a documented
+contract, which is why a kernel cannot be written to exploit it portably.}
+\label{fig:ch4-regfile-banks}
+\end{figure}
+
+\section{Occupancy as an integer programme}
+\label{sec:ch4-occupancy}
+
+Define occupancy as the ratio of resident warps to the architectural maximum,
+$\mathcal{O} = W_{\mathrm{res}} / W_{\max}$. For the remainder of this section
+fix compute capability 7.0, whose relevant limits are collected in
+\cref{tab:ch4-cc70-limits}. Three ceilings act simultaneously, and the
+resident-warp count is the minimum of the three.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[The published limits used in the occupancy derivation, all for compute capability 7.0]{The published limits used in the occupancy derivation, all for compute
+capability 7.0. The last two rows are the allocation granularities assumed by
+the occupancy model distributed with the toolkit; they are the reason the
+derived curves are staircases rather than smooth hyperbolae, and every derived
+number in this section is contingent on them.}
+\label{tab:ch4-cc70-limits}
+\begin{tabular}{@{}llrl@{}}
+\toprule
+Symbol & Quantity & Value & Source \\
+\midrule
+$W$              & threads per warp                & 32      & \citep{nvidia_cuda_guide} \\
+$W_{\max}$       & resident warps per \sm{}        & 64      & \citep{nvidia_cuda_guide, nvidia_volta_whitepaper} \\
+$T_{\max}$       & resident threads per \sm{}      & 2\,048  & \citep{nvidia_cuda_guide} \\
+$B_{\max}$       & resident blocks per \sm{}       & 32      & \citep{nvidia_cuda_guide} \\
+$R_{\mathrm{sm}}$& 32-bit registers per \sm{}      & 65\,536 & \citep{nvidia_cuda_guide, nvidia_volta_whitepaper} \\
+$r_{\max}$       & registers per thread            & 255     & \citep{nvidia_cuda_guide} \\
+$S_{\mathrm{sm}}$& \smem{} per \sm{}, opt-in       & 96\,KB  & \citep{nvidia_volta_whitepaper} \\
+$g_{r}$          & register allocation unit, per warp & 256  & \citep{nvidia_cuda_guide, nvidia_best_practices} \\
+$g_{s}$          & \smem{} allocation unit         & 128\,B  & \citep{nvidia_cuda_guide, nvidia_best_practices} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The three ceilings}
+\label{sec:ch4-ceilings}
+
+Let a kernel use $r$ registers per thread, $S_b$ bytes of \smem{} per block,
+and $t$ threads per block, so that each block contains $w = t/W$ warps.
+Registers are not allocated one at a time. The allocation is per warp and is
+rounded up to a multiple of $g_r$, so a warp costs
+
+\begin{equation}
+  R_w(r) = \left\lceil \frac{W \cdot r}{g_r} \right\rceil g_r
+         = \left\lceil \frac{r}{8} \right\rceil \cdot 256
+  \label{eq:ch4-regs-per-warp}
+\end{equation}
+
+\noindent registers, the simplification following from $W = 32$ and
+$g_r = 256$. The register ceiling on resident blocks is then
+
+\begin{equation}
+  B_{\mathrm{reg}} = \left\lfloor \frac{R_{\mathrm{sm}}}{R_w(r) \cdot w} \right\rfloor ,
+  \label{eq:ch4-reg-ceiling}
+\end{equation}
+
+\noindent the shared-memory ceiling is
+
+\begin{equation}
+  B_{\mathrm{smem}} = \left\lfloor
+    \frac{S_{\mathrm{sm}}}{\lceil S_b / g_s \rceil g_s} \right\rfloor ,
+  \label{eq:ch4-smem-ceiling}
+\end{equation}
+
+\noindent and the two hard limits give $B_{\mathrm{thr}} = \lfloor T_{\max}/t
+\rfloor$ and $B_{\max} = 32$. Resident warps and occupancy follow:
+
+\begin{equation}
+  W_{\mathrm{res}} = w \cdot \min\!\left(
+    B_{\mathrm{reg}},\, B_{\mathrm{smem}},\, B_{\mathrm{thr}},\, B_{\max}
+  \right),
+  \qquad
+  \mathcal{O} = \frac{W_{\mathrm{res}}}{W_{\max}} .
+  \label{eq:ch4-occupancy}
+\end{equation}
+
+Everything unpleasant about occupancy tuning is contained in the two floor
+functions and the two ceiling functions of
+\crefrange{eq:ch4-regs-per-warp}{eq:ch4-occupancy}. The function is piecewise
+constant in every argument, so a kernel can consume extra registers for free
+over most of the range and then lose a whole block of warps at a single
+threshold. \Cref{tab:ch4-register-cliff} evaluates
+\cref{eq:ch4-reg-ceiling,eq:ch4-occupancy} across the register range for
+256-thread blocks and locates those thresholds. The clearest is at $r = 32$.
+With $r = 32$, \cref{eq:ch4-regs-per-warp} gives $R_w = 1024$, so a block of
+eight warps costs 8{,}192 registers and exactly eight blocks fit: 64 warps,
+100\% occupancy. With $r = 33$ the ceiling in \cref{eq:ch4-regs-per-warp} jumps
+to $R_w = 1280$, a block costs 10{,}240 registers, only six fit, and occupancy
+falls to $48/64 = 75\%$. One register per thread costs two entire blocks.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Occupancy against registers per thread for 256-thread blocks on compute capability 7.0\,\ldots]{Occupancy against registers per thread for 256-thread blocks on
+compute capability 7.0, derived from
+\crefrange{eq:ch4-regs-per-warp}{eq:ch4-occupancy}. The row pair at $r = 32$
+and $r = 33$ is the point of the table: one additional register per thread
+costs two whole blocks and a quarter of the occupancy, because the warp
+allocation granularity of 256 registers admits no partial payment.}
+\label{tab:ch4-register-cliff}
+\begin{tabular}{@{}rrrrrl@{}}
+\toprule
+$r$ & $R_w(r)$ & $B_{\mathrm{reg}}$ & Warps & $\mathcal{O}$ & Binding constraint \\
+\midrule
+16  & 512   & 16 & 64 & 100.0\% & $T_{\max}$ \\
+24  & 768   & 10 & 64 & 100.0\% & $T_{\max}$ \\
+32  & 1\,024 & 8 & 64 & 100.0\% & $T_{\max}$, registers (tie) \\
+33  & 1\,280 & 6 & 48 & 75.0\%  & registers \\
+40  & 1\,280 & 6 & 48 & 75.0\%  & registers \\
+48  & 1\,536 & 5 & 40 & 62.5\%  & registers \\
+56  & 1\,792 & 4 & 32 & 50.0\%  & registers \\
+64  & 2\,048 & 4 & 32 & 50.0\%  & registers \\
+72  & 2\,304 & 3 & 24 & 37.5\%  & registers \\
+96  & 3\,072 & 2 & 16 & 25.0\%  & registers \\
+128 & 4\,096 & 2 & 16 & 25.0\%  & registers \\
+168 & 5\,376 & 1 & 8  & 12.5\%  & registers \\
+255 & 8\,192 & 1 & 8  & 12.5\%  & registers \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{fig:ch4-occ-registers} plots the same function twice: once with the block
+quantisation of \cref{eq:ch4-occupancy} in force, and once ignoring it, that is
+allowing warps to be admitted individually. The gap between the two curves is
+pure allocation loss --- warps that the register file could hold but that no
+whole block can bring in. It is largest exactly where a tuned kernel wants to
+sit, between thirty and eighty registers per thread.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={registers per thread, $r$},
+  ylabel={occupancy $\mathcal{O}$ (\%)},
+  xmin=0, xmax=256, ymin=0, ymax=108,
+  xtick={0,32,64,96,128,160,192,224,256},
+  ytick={0,12.5,25,37.5,50,62.5,75,87.5,100},
+  yticklabels={0,12.5,25,37.5,50,62.5,75,87.5,100},
+  legend pos=north east
+]
+\addplot[const plot, draw=simtblue, thick] coordinates {
+  (1,100) (33,79.69) (41,65.63) (49,56.25) (57,50) (65,43.75) (73,39.06)
+  (81,35.94) (89,32.81) (97,29.69) (105,28.13) (113,26.56) (121,25)
+  (129,23.44) (137,21.88) (145,20.31) (153,18.75) (169,17.19) (185,15.63)
+  (201,14.06) (225,12.5) (256,12.5)
+};
+\addlegendentry{warp-granular bound, \cref{eq:ch4-reg-ceiling}}
+\addplot[const plot, draw=simtred, thick, dashed] coordinates {
+  (1,100) (33,75) (41,62.5) (49,50) (65,37.5) (81,25) (129,12.5) (256,12.5)
+};
+\addlegendentry{with 256-thread block quantisation}
+\end{axis}
+\end{tikzpicture}
+\caption[Occupancy is a staircase in registers per thread, and block quantisation lowers every tread\,\ldots]{Occupancy is a staircase in registers per thread, and block
+quantisation lowers every tread of it. The vertical distance between the two
+curves is capacity the register file has but the allocator cannot issue, since
+warps enter only in whole blocks; it is widest between thirty and eighty
+registers per thread, which is precisely the range a register-blocked kernel
+occupies. Derived from
+\crefrange{eq:ch4-regs-per-warp}{eq:ch4-occupancy} with the limits of
+\cref{tab:ch4-cc70-limits}.}
+\label{fig:ch4-occ-registers}
+\end{figure}
+
+\Cref{fig:ch4-occ-smem} does the same for the scratchpad, and shows a second
+effect. With 256-thread blocks, occupancy is flat at 100\% up to 12\,KB per
+block, because $\lfloor 96/12 \rfloor = 8$ blocks of eight warps saturate
+$W_{\max}$, and then descends in steps of one block. With 128-thread blocks the
+steps are half as tall, which is the expected benefit of finer granularity, but
+the curve saturates earlier: 64 warps now needs sixteen resident blocks, so the
+budget per block is only 6\,KB. Smaller blocks buy resolution in the
+shared-memory dimension and spend it in the block-count dimension. There is no
+configuration that is best in both.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={\smem{} per block, $S_b$ (KB)},
+  ylabel={occupancy $\mathcal{O}$ (\%)},
+  xmin=0, xmax=96, ymin=0, ymax=108,
+  xtick={0,12,24,36,48,60,72,84,96},
+  ytick={0,12.5,25,37.5,50,62.5,75,87.5,100},
+  legend pos=north east
+]
+\addplot[const plot, draw=simtblue, thick] coordinates {
+  (0,100) (12,87.5) (13.71,75) (16,62.5) (19.2,50) (24,37.5) (32,25)
+  (48,12.5) (96,12.5)
+};
+\addlegendentry{256-thread blocks (8 warps each)}
+\addplot[const plot, draw=simtgreen, thick, dashed] coordinates {
+  (0,100) (6,93.75) (6.4,87.5) (6.86,81.25) (7.38,75) (8,68.75) (8.73,62.5)
+  (9.6,56.25) (10.67,50) (12,43.75) (13.71,37.5) (16,31.25) (19.2,25)
+  (24,18.75) (32,12.5) (48,6.25) (96,6.25)
+};
+\addlegendentry{128-thread blocks (4 warps each)}
+\end{axis}
+\end{tikzpicture}
+\caption[The shared-memory staircase shows the trade that block size really makes]{The shared-memory staircase shows the trade that block size really
+makes. Halving the block size halves the height of each step, giving finer
+control, but it also doubles the number of blocks needed to fill the warp slots,
+so the 96\,KB scratchpad must now be divided sixteen ways instead of eight and
+full occupancy becomes unreachable above 6\,KB per block. Derived from
+\cref{eq:ch4-smem-ceiling,eq:ch4-occupancy}.}
+\label{fig:ch4-occ-smem}
+\end{figure}
+
+\Cref{tab:ch4-ceilings} finally evaluates all four ceilings together for eight
+launch configurations, and identifies which constraint binds in each. The
+pattern to notice is that the binding constraint moves. Small blocks with modest
+register demand are limited by the thread and block hard limits; the moment
+register-blocking raises $r$ past the low thirties, registers bind; and large
+blocks staging large tiles are limited by the scratchpad. A kernel author who
+tunes only one of the three is optimising against a constraint that may not be
+active.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[All four ceilings evaluated for eight launch configurations on compute capability 7.0\,\ldots]{All four ceilings evaluated for eight launch configurations on compute
+capability 7.0, derived from
+\crefrange{eq:ch4-regs-per-warp}{eq:ch4-occupancy}. The binding constraint
+migrates across the rows, from the hard thread limit to registers to the
+scratchpad, which is the practical argument for treating occupancy as a
+three-constraint programme rather than a single knob.}
+\label{tab:ch4-ceilings}
+\begin{tabular}{@{}rrrrrrrrl@{}}
+\toprule
+$t$ & $r$ & $S_b$ & $B_{\mathrm{reg}}$ & $B_{\mathrm{smem}}$ &
+$B_{\mathrm{thr}}$ & Warps & $\mathcal{O}$ & Binds \\
+\midrule
+128  & 32  & 4\,KB  & 16 & 24 & 16 & 64 & 100.0\% & $T_{\max}$ \\
+256  & 24  & 8\,KB  & 10 & 12 & 8  & 64 & 100.0\% & $T_{\max}$ \\
+256  & 32  & 8\,KB  & 8  & 12 & 8  & 64 & 100.0\% & tie \\
+256  & 33  & 8\,KB  & 6  & 12 & 8  & 48 & 75.0\%  & registers \\
+256  & 64  & 16\,KB & 4  & 6  & 8  & 32 & 50.0\%  & registers \\
+256  & 96  & 16\,KB & 2  & 6  & 8  & 16 & 25.0\%  & registers \\
+512  & 32  & 32\,KB & 4  & 3  & 4  & 48 & 75.0\%  & \smem{} \\
+1024 & 32  & 48\,KB & 2  & 2  & 2  & 64 & 100.0\% & tie \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+One dimension of the programme remains, and it is the least intuitive. Holding
+$r$ and $S_b$ fixed and sweeping the block size $t$ produces
+\cref{fig:ch4-occ-blocksize}, which is not merely a staircase but a sawtooth:
+occupancy is \emph{not} monotone in block size. The reason is visible in
+\cref{eq:ch4-occupancy}. Resident warps are $w \cdot \min(\cdot)$, a product of
+an increasing factor and a decreasing one, and the minimum is a floor function,
+so the product peaks whenever $w$ divides the active ceiling exactly and falls
+away on either side. For the configuration plotted --- 32 registers per thread
+and 8\,KB per block --- full occupancy is reached at exactly three block sizes
+out of the thirty-two legal ones, and a 704-thread block achieves 69\% where a
+672-thread block achieves 98\%. This is why the launch configuration is a search
+rather than a calculation, and why the toolkit ships an occupancy calculator
+rather than a formula for the programmer to apply
+\citep{nvidia_cuda_guide, nvidia_best_practices}.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={threads per block, $t$},
+  ylabel={occupancy $\mathcal{O}$ (\%)},
+  xmin=0, xmax=1056, ymin=0, ymax=112,
+  xtick={0,128,256,384,512,640,768,896,1024},
+  ytick={0,25,50,75,100},
+  legend pos=south east
+]
+\addplot[draw=simtblue, thick, mark=*, mark size=1.1pt] coordinates {
+  (32,18.75) (64,37.5) (96,56.25) (128,75) (160,93.75) (192,93.75)
+  (224,98.44) (256,100) (288,98.44) (320,93.75) (352,85.94) (384,93.75)
+  (416,81.25) (448,87.5) (480,93.75) (512,100) (544,79.69) (576,84.38)
+  (608,89.06) (640,93.75) (672,98.44) (704,68.75) (736,71.88) (768,75)
+  (800,78.13) (832,81.25) (864,84.38) (896,87.5) (928,90.63) (960,93.75)
+  (992,96.88) (1024,100)
+};
+\addlegendentry{$r = 32$, $S_b = 8$\,KB}
+\end{axis}
+\end{tikzpicture}
+\caption[Occupancy is not monotone in block size]{Occupancy is not monotone in block size. Because
+\cref{eq:ch4-occupancy} multiplies an increasing warp count by a decreasing
+floored block count, the achievable occupancy collapses whenever the block's
+warp count stops dividing the active ceiling: here a 704-thread block reaches
+69\% while a 672-thread block reaches 98\%. Full occupancy occurs at only three
+of the thirty-two legal block sizes, which is why launch configuration is
+searched rather than computed. Derived from
+\crefrange{eq:ch4-regs-per-warp}{eq:ch4-occupancy}.}
+\label{fig:ch4-occ-blocksize}
+\end{figure}
+
+\Cref{tab:ch4-currencies} summarises the exchange rates that this algebra
+implies, and \cref{lst:ch4-launch-bounds} shows the two mechanisms by which a
+programmer participates in the allocation rather than merely observing it. A
+\code{\_\_launch\_bounds\_\_} annotation tells the compiler the block size and
+the minimum number of blocks per multiprocessor the kernel intends to achieve,
+from which the compiler derives a register budget and spills if it cannot meet
+it; \code{-maxrregcount} imposes the cap directly
+\citep{nvidia_cuda_guide, nvidia_best_practices}. Both are ways of choosing a
+point on the staircase of \cref{fig:ch4-occ-registers} deliberately instead of
+accepting whatever the register allocator happens to produce.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[The three currencies and the rate at which the compute-capability-7.0 allocator exchanges\,\ldots]{The three currencies and the rate at which the compute-capability-7.0
+allocator exchanges them, derived from \cref{tab:ch4-cc70-limits}. The middle
+column is the entire budget a kernel has at full occupancy; every optimisation
+in \cref{ch:sgemm} consists of deciding which of these three allowances to
+exceed, and by how much.}
+\label{tab:ch4-currencies}
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Currency & Budget at $\mathcal{O} = 1$ & Granularity of the exchange \\
+\midrule
+Registers  & 32 per thread   & 256 registers per warp, so 8 per thread \\
+\smem{}    & 48\,B per thread & 128\,B per block \\
+Warp slots & 64 per \sm{}    & one block, so $t/32$ warps at a time \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{lstlisting}[caption={Two ways to choose a point on the occupancy
+staircase deliberately. The annotation on line 4 promises a 256-thread block
+and asks for at least eight resident blocks, which by
+\cref{eq:ch4-reg-ceiling} caps the kernel at 32 registers per thread; the
+compiler will spill to local memory rather than break the promise, so the
+annotation converts an occupancy problem into a spill problem that the profiler
+can see.}, label={lst:ch4-launch-bounds}]
+// Without the annotation the register allocator is free to use as many
+// registers as it likes, and occupancy is whatever falls out.
+__global__ void tile_kernel(const float* __restrict__ A,
+                            const float* __restrict__ B, float* C, int N);
+
+// 256 threads per block, at least 8 blocks resident per SM.
+// 65536 / (8 blocks * 8 warps) = 1024 registers per warp = 32 per thread.
+__global__ __launch_bounds__(256, 8)
+void tile_kernel_bounded(const float* __restrict__ A,
+                         const float* __restrict__ B, float* C, int N)
+{
+  __shared__ float As[8][128];   // 4096 B
+  __shared__ float Bs[8][128];   // 4096 B  -> S_b = 8 KB, B_smem = 12
+  float acc = 0.0f;
+  // ... staged loop over K ...
+  C[blockIdx.y * N + blockIdx.x] = acc;
+}
+
+// Alternatively, cap the whole translation unit from the command line:
+//   nvcc -maxrregcount=32 -arch=sm_70 tile.cu
+\end{lstlisting}
+
+\section{Why maximum occupancy is not the objective}
+\label{sec:ch4-not-objective}
+
+Occupancy is a means, not an end. Its only function is to supply enough
+independent work to cover latency, and a warp is merely one convenient
+container for independent work. \citet{volkov2008benchmarking} made this point
+by construction: their dense linear algebra kernels ran faster than the vendor
+library of the day while deliberately using fewer threads, each holding more
+values in registers, and therefore running at an occupancy well below the
+maximum. \citet{volkov2016thesis} generalises the observation into a latency
+argument built on Little's law. If a pipeline or memory system with latency
+$\tau$ is to be kept busy at throughput $\lambda$, the number of operations
+that must be in flight is
+
+\begin{equation}
+  C = \lambda \cdot \tau ,
+  \label{eq:ch4-littles-law}
+\end{equation}
+
+\noindent and \cref{eq:ch4-littles-law} says nothing whatever about how those
+$C$ operations are distributed across threads. Occupancy supplies
+thread-level parallelism; unrolling and register-blocking supply
+instruction-level and memory-level parallelism within a thread; the machine
+cannot tell the difference. This is the same decomposition that
+\citet{hong2009analytical} formalise into an analytical model, in which the
+achieved throughput of a kernel is determined by the interaction of the number
+of memory requests a warp can have outstanding with the number of warps
+available to issue them, and in which adding warps beyond the point where the
+memory system saturates buys nothing.
+
+The arithmetic is worth doing, because it shows how modest $C$ actually is. Take
+the V100 figures: 900\,\gbs{} of peak memory bandwidth, a 1.53\,GHz boost clock
+and 80 multiprocessors \citep{nvidia_volta_whitepaper}. Bandwidth per
+multiprocessor per clock is
+
+\begin{equation}
+  \frac{900 \times 10^{9}\ \text{B/s}}{1.53 \times 10^{9}\ \text{Hz} \times 80}
+  = 7.35\ \text{B/cycle}.
+  \label{eq:ch4-bytes-per-cycle}
+\end{equation}
+
+\noindent Assume, as an assumption and not a specification, a dependent global
+load latency of the order of 400 cycles, which is the scale the microbenchmark
+literature reports for this generation \citep{jia2018volta}. Then
+\cref{eq:ch4-littles-law} requires $7.35 \times 400 \approx 2{,}941$ bytes in
+flight per multiprocessor, and since a fully coalesced warp-wide load of 4-byte
+elements requests 128 bytes, that is
+
+\begin{equation}
+  \left\lceil \frac{2{,}941}{128} \right\rceil = 23
+  \label{eq:ch4-transactions}
+\end{equation}
+
+\noindent concurrent transactions per multiprocessor. Twenty-three transactions
+can be produced by twenty-three warps with one outstanding load each, which is
+36\% occupancy, or by six warps with four outstanding loads each, which is 9\%.
+\Cref{fig:ch4-littles-law} plots the trade for two latency assumptions. The
+curve is a hyperbola, and the practical consequence is that the occupancy a
+kernel needs is inversely proportional to the independent work each of its
+threads carries.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={independent memory operations in flight per warp},
+  ylabel={occupancy required (\%)},
+  xmin=0.5, xmax=8.5, ymin=0, ymax=62,
+  xtick={1,2,3,4,6,8},
+  legend pos=north east
+]
+\addplot[draw=simtblue, thick, mark=*, mark size=1.6pt] coordinates {
+  (1,35.9) (2,18.8) (3,12.5) (4,9.4) (6,6.3) (8,4.7)
+};
+\addlegendentry{$\tau = 400$ cycles}
+\addplot[draw=simtred, thick, dashed, mark=square*, mark size=1.6pt] coordinates {
+  (1,54.7) (2,28.1) (3,18.8) (4,14.1) (6,9.4) (8,7.8)
+};
+\addlegendentry{$\tau = 600$ cycles}
+\end{axis}
+\end{tikzpicture}
+\caption[The occupancy needed to saturate memory bandwidth falls as a hyperbola in the memory-level\,\ldots]{The occupancy needed to saturate memory bandwidth falls as a hyperbola
+in the memory-level parallelism each warp carries, so a kernel with four
+independent loads in flight per warp needs roughly a tenth of the warp slots
+that a kernel with one load needs. Derived from
+\crefrange{eq:ch4-littles-law}{eq:ch4-transactions} using the published
+bandwidth, clock and multiprocessor count of \citep{nvidia_volta_whitepaper}
+and an assumed latency of the scale measured by \citep{jia2018volta}; the
+absolute values are therefore only as good as that assumption, but the shape of
+the curve is not.}
+\label{fig:ch4-littles-law}
+\end{figure}
+
+The same substitution applies to arithmetic latency, at a much smaller scale
+and with a much cheaper remedy. \Cref{tab:ch4-ilp-tlp} works both cases side by
+side. Covering a four-cycle dependent fused multiply--add on a partition whose
+FP32 pipeline consumes a warp instruction every two clocks requires only two
+instructions in flight, which one warp with two independent accumulators
+supplies for free; covering a four-hundred-cycle memory latency requires
+twenty-three, which needs either many warps or aggressive unrolling. The
+asymmetry is the reason register-blocking is such a good trade. A kernel that
+raises its register count to hold more accumulators simultaneously buys the
+instruction-level parallelism that covers arithmetic latency, buys the
+memory-level parallelism that covers a share of memory latency, and buys
+arithmetic intensity --- and pays for all three with the same occupancy step.
+
+\begin{table}[tb]
+\centering
+\footnotesize
+\caption[Two latencies, the concurrency each requires, and the ways of supplying it, derived for one\,\ldots]{Two latencies, the concurrency each requires, and the ways of
+supplying it, derived for one partition of a compute-capability-7.0
+multiprocessor. The asymmetry between the rows is the argument for
+register-blocking: arithmetic latency is covered almost for free by independent
+accumulators, whereas memory latency is expensive whichever way it is paid, so
+a kernel should prefer the mechanism that also raises arithmetic intensity.}
+\label{tab:ch4-ilp-tlp}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Latency to cover & Cycles & In flight & Warps at & Warps at \\
+                 &        & needed    & ILP $=1$ & ILP $=4$ \\
+\midrule
+Dependent FFMA, measured \citep{jia2018volta} & 4   & 2  & 2  & 1 \\
+Global load, assumed \citep{jia2018volta}     & 400 & 23 & 23 & 6 \\
+\addlinespace
+\multicolumn{5}{@{}l@{}}{\footnotesize Occupancy implied by the last column:
+$1/16 = 6\%$ and $6/64 = 9\%$ respectively.} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This is the design rule that the measured study of \cref{ch:sgemm} exists to
+test. Registers spent on accumulators are not waste: each additional
+accumulator held in a register is a value that need not be re-read from the
+scratchpad, so the ratio of arithmetic to memory traffic --- the arithmetic
+intensity $\ai$ --- rises roughly in proportion to the register-blocking
+factor, while the occupancy cost is only the staircase of
+\cref{fig:ch4-occ-registers}. The rule is therefore: spend registers on
+accumulators until either the spill threshold or the point where the machine no
+longer has enough warps to cover its own arithmetic latency, and accept the
+occupancy loss. \Cref{lst:ch4-accumulators} shows the shape of the inner loop
+that this rule produces. Whether the rule holds, and where its optimum sits, is
+a question about a particular chip and a particular problem size, and it is
+answered by measurement in \cref{ch:sgemm} rather than by argument here.
+
+\begin{lstlisting}[caption={The inner loop that trades occupancy for arithmetic
+intensity. Each thread holds \code{TM}$\times$\code{TN} accumulators in
+registers, so the \code{TM}$+$\code{TN} scratchpad reads on lines 7--10 feed
+\code{TM}$\times$\code{TN} multiply--adds instead of one, and the accumulators
+are mutually independent, which supplies the instruction-level parallelism that
+\cref{eq:ch4-littles-law} says can replace occupancy. Whether the trade pays,
+and at what \code{TM} and \code{TN}, is measured in \cref{ch:sgemm}.},
+label={lst:ch4-accumulators}]
+float acc[TM][TN] = {0.0f};        // TM*TN registers, held for the whole loop
+float a_frag[TM], b_frag[TN];
+
+for (int k = 0; k < BK; ++k) {
+  // TM + TN shared-memory reads ...
+  #pragma unroll
+  for (int i = 0; i < TM; ++i) a_frag[i] = As[k][ty * TM + i];
+  #pragma unroll
+  for (int j = 0; j < TN; ++j) b_frag[j] = Bs[k][tx * TN + j];
+
+  // ... feed TM * TN independent fused multiply-adds.
+  #pragma unroll
+  for (int i = 0; i < TM; ++i)
+    #pragma unroll
+    for (int j = 0; j < TN; ++j)
+      acc[i][j] += a_frag[i] * b_frag[j];
+}
+\end{lstlisting}
+
+\section{Shared memory and the L1 as one structure}
+\label{sec:ch4-smem-l1}
+
+From Volta onward the scratchpad and the L1 data cache are not two memories but
+one array with a configurable division \citep{nvidia_volta_whitepaper,
+choquette2018volta}. A compute-capability-7.0 multiprocessor holds 128\,KB of
+unified storage from which up to 96\,KB may be carved out as \smem{}, the
+remainder serving as L1; Ampere raises the array to 192\,KB with up to 164\,KB
+carved out, and Hopper to 256\,KB with up to 228\,KB
+\citep{nvidia_ampere_whitepaper, nvidia_hopper_whitepaper}.
+\Cref{fig:ch4-l1-split} draws the available splits and
+\cref{lst:ch4-carveout} shows how a kernel requests one.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+  \foreach \i/\x/\sh/\lab in {0/0/0/{0 / 128}, 1/2.6/1.25/{32 / 96},
+                              2/5.2/2.5/{64 / 64}, 3/7.8/3.75/{96 / 32}}{
+    \draw[draw=simtblue!60!black, fill=simtblue!30]
+      (\x,0) rectangle (\x+1.6,\sh);
+    \draw[draw=simtblue!60!black, fill=simtblue!8]
+      (\x,\sh) rectangle (\x+1.6,5.0);
+    \node[note, anchor=north] at (\x+0.8,-0.15) {\lab};
+  }
+  \draw[draw=simtblue!60!black, fill=simtblue!8] (0,-1.35) rectangle (0.3,-1.05);
+  \node[lbl, anchor=west] at (0.4,-1.2) {hardware-managed L1};
+  \draw[draw=simtblue!60!black, fill=simtblue!30] (5.2,-1.35) rectangle (5.5,-1.05);
+  \node[lbl, anchor=west] at (5.6,-1.2) {programmer-managed \smem{}};
+  \node[note, anchor=north west] at (0,-0.7)
+    {carveout, \smem{}\,/\,L1 in KB, out of a 128\,KB unified array};
+  \draw[timeaxis] (-0.35,0) -- (-0.35,5.2);
+  \node[note, anchor=south, rotate=90] at (-0.55,2.0) {128\,KB};
+\end{tikzpicture}
+\caption[The scratchpad and the L1 are one array with a movable boundary, so capacity given to the\,\ldots]{The scratchpad and the L1 are one array with a movable boundary, so
+capacity given to the programmer is capacity taken from the hardware. What the
+programmer buys with it is not capacity but determinism: an address in the
+carved-out region is guaranteed resident until overwritten, whereas a line in
+the L1 portion may be evicted by any other access. Splits from
+\citep{nvidia_volta_whitepaper}.}
+\label{fig:ch4-l1-split}
+\end{figure}
+
+\begin{lstlisting}[caption={Requesting a scratchpad carveout. The opt-in on
+line 6 is required because dynamic allocations above 48\,KB per block are not
+available by default; the hint on line 10 expresses a preference for the split
+rather than a guarantee, so a kernel must be written to work at whatever split
+it is given \citep{nvidia_cuda_guide}.}, label={lst:ch4-carveout}]
+// A block wants 64 KB of dynamic shared memory. Anything above 48 KB per
+// block must be opted into explicitly, per kernel.
+size_t bytes = 64 * 1024;
+
+cudaFuncSetAttribute(tile_kernel,
+                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                     bytes);
+
+// Express a preference for how the unified array is divided. This is a hint:
+// the driver may give less, so the kernel must not assume it was honoured.
+cudaFuncSetAttribute(tile_kernel,
+                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                     75);   // percent of the array preferred as shared memory
+
+tile_kernel<<<grid, 256, bytes>>>(A, B, C, N);
+\end{lstlisting}
+
+What does a programmer buy by taking capacity away from the cache? Not
+capacity: the array is the same size either way. Two things are bought, and
+both are properties of the allocation rather than of the storage. The first is
+determinism. A value written to the scratchpad remains there until the program
+overwrites it, so the number of cycles an inner loop takes does not depend on
+whether some unrelated access evicted a line. For a kernel whose reuse pattern
+is known statically --- and a tiled matrix multiply is the canonical example ---
+this converts a probabilistic cost into a fixed one, which is what makes the
+performance model of \cref{ch:sgemm} predictive at all. The second is explicit
+reuse. A cache exploits reuse that the access stream happens to exhibit; a
+scratchpad exploits reuse that the programmer has arranged, including reuse
+between threads that a cache cannot see as reuse because the addresses arrive
+from different lanes in a different order. The cost is that the programmer now
+owns a correctness obligation, in the form of the barriers that separate writes
+to the scratchpad from reads of it. The banking of this array into 32 banks, the
+conflict rules that follow, and the interaction between coalescing and bank
+conflicts are properly part of the memory hierarchy and are analysed in
+\cref{ch:memory}; this chapter needs only the capacity, because capacity is
+what appears in \cref{eq:ch4-smem-ceiling}.
+
+\section{Putting the tile together}
+\label{sec:ch4-summary}
+
+\Cref{fig:ch4-summary-tile} assembles every structure this chapter has
+discussed into one annotated tile, with the resource that each structure
+rations marked against it. Read as a whole, the diagram makes the chapter's
+claim visible: there is no component of this design whose purpose is to make a
+single thread fast. The instruction cache is shared, the scheduler picks
+whichever warp is ready rather than the oldest, the register file is sized for
+occupancy rather than for bypass latency, and the scratchpad is exposed to the
+programmer precisely because the hardware declines to guess what will be
+reused. Every one of these decisions converts single-thread latency into
+aggregate throughput, and each of them is paid for out of one of the three
+budgets of \cref{tab:ch4-currencies}.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+  \draw[draw=simtgray, rounded corners=3pt, fill=shade!50]
+    (-0.4,0.8) rectangle (13.6,-5.9);
+  \node[hdr, anchor=north west] at (-0.3,0.7) {The multiprocessor as an allocator};
+
+  \node[memblk, minimum width=13.2cm, minimum height=6mm] (ic) at (6.6,-0.1)
+    {instruction cache \quad \textcolor{simtgray}{\emph{rations: fetch bandwidth}}};
+
+  \foreach \i/\x in {0/0.05, 1/3.4, 2/6.75, 3/10.1}{
+    \node[ctrlblk, minimum width=3.1cm, minimum height=8mm] at (\x+1.6,-1.1)
+      {warp scheduler \i\\\emph{rations: 16 warp slots}};
+    \node[memblk, minimum width=3.1cm, minimum height=8mm] at (\x+1.6,-2.15)
+      {register file slice\\\emph{rations: 16{,}384 registers}};
+    \node[alublk, minimum width=3.1cm, minimum height=8mm] at (\x+1.6,-3.2)
+      {FP32 / INT32 / FP64\\tensor, SFU, LD/ST};
+  }
+
+  \node[memblk, minimum width=13.2cm, minimum height=8mm] (um) at (6.6,-4.3)
+    {unified L1 and \smem{}, 128\,KB \quad
+     \textcolor{simtgray}{\emph{rations: 96\,KB of scratchpad}}};
+  \node[netblk, minimum width=6.4cm, minimum height=6mm] (l2) at (3.35,-5.3)
+    {to L2, then HBM};
+  \node[badblk, minimum width=6.4cm, minimum height=6mm] (fail) at (9.85,-5.3)
+    {failure modes: \cref{ch:divergence}, \cref{ch:memory}};
+
+  \draw[ctrlflow] (6.6,-0.4) -- (6.6,-0.65);
+  \draw[dataflow] (um.south west) -- (l2.north west);
+  \draw[flow, draw=simtred] (um.south east) -- (fail.north east);
+\end{tikzpicture}
+\caption[Every structure in the tile rations something, and the italic annotations name what]{Every structure in the tile rations something, and the italic
+annotations name what. Nothing in the design exists to reduce the latency of a
+single thread: the scheduler prefers whichever warp is ready over the oldest,
+the register file is sized for residency rather than for bypass, and the
+scratchpad is exposed because the hardware declines to guess what will be
+reused. The two red exits are the subjects of the next two chapters.}
+\label{fig:ch4-summary-tile}
+\end{figure}
+
+Two failure modes follow directly from the structure, and they organise the next
+two chapters. The first is on the control side. The scheduler issues one
+instruction for a whole warp, so if the lanes of that warp want different
+instructions, the hardware must run the alternatives in sequence with some
+lanes masked off. The issue slot is consumed either way, so divergence does not
+slow a warp down by making it wait; it slows the warp down by making it issue
+instructions that do useful work for only part of its width. That accounting,
+and the hardware mechanisms that limit the damage, are the subject of
+\cref{ch:divergence}. The second is on the data side. The 128\,KB array at the
+bottom of \cref{fig:ch4-summary-tile} talks to the rest of the machine in
+transactions of fixed width, so a warp whose thirty-two addresses fall in one
+aligned region is served in one transaction while a warp whose addresses are
+scattered may need thirty-two, fetching and discarding most of what it moved.
+That is a bandwidth loss rather than an issue loss, and it is the subject of
+\cref{ch:memory}. The two failures are duals: divergence wastes issue slots
+that the scheduler has, and uncoalesced access wastes bytes that the memory
+system moved. Both are consequences of having bought throughput with the
+guarantee of independent control flow per lane, which is the bargain this paper
+is named for.

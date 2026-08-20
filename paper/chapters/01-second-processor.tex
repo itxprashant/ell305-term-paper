@@ -1,0 +1,1047 @@
+% ---------------------------------------------------------------------------
+% Chapter 1 -- Why a second kind of processor exists      budget: 12 pages
+% ---------------------------------------------------------------------------
+\chapter{Why a Second Kind of Processor Exists}
+\label{ch:second-processor}
+
+\textbookmap{Primary: \bca{12.1}, \bca{12.1.1}, \bca{12.1.2}, \bca{12.2.1},
+\bca{12.2.2}, \bca{12.2.3}, \bca{12.3}. Secondary: \bca{10.9}, \bca{10.10},
+\bca{12.4.8}, \bcaapp{B}.}
+
+A modern desktop contains two general-purpose processors that disagree about
+almost everything. One of them spends the overwhelming majority of its
+transistors on machinery whose only purpose is to make a single chain of
+dependent instructions finish sooner: caches that shorten the average memory
+latency, predictors that guess the direction of a branch before the condition
+is known, and an out-of-order engine that finds and issues whatever few
+independent instructions happen to lie within a window of a few hundred. The
+other spends the majority of its transistors on arithmetic units and on the
+register file that feeds them, and it deals with memory latency not by
+shortening it but by having so much other work resident that the wait is never
+observed. Both are programmable in C. Neither is a special case of the other.
+
+This chapter argues that the second machine exists for a reason that is
+economic before it is architectural, and that the price it charges is
+specific enough to be written down as a contract. We build the argument in
+five steps: what a latency-oriented core buys with its area
+(\cref{sec:ch1-latency-machine}); why the scaling regime that made that design
+automatically faster every two years ended (\cref{sec:ch1-free-lunch}); which
+workloads make a second, throughput-oriented processor rational
+(\cref{sec:ch1-workloads}); the precise statement of the \simt{} bargain and
+the latency-hiding arithmetic it forces on the programmer
+(\cref{sec:ch1-bargain}); and the roadmap by which the rest of the paper pays
+out the consequences (\cref{sec:ch1-roadmap}).
+
+\section{The latency-oriented machine}
+\label{sec:ch1-latency-machine}
+
+The accounting frame for everything that follows is the performance equation.
+The wall-clock time $T$ of a program is the product of three independent
+factors: the number of dynamic instructions $N_{\mathrm{inst}}$, the average
+cycles per instruction $\mathrm{CPI}$, and the clock period,
+
+\begin{equation}
+  T \;=\; \frac{N_{\mathrm{inst}} \times \mathrm{CPI}}{f_{\mathrm{clk}}}.
+  \label{eq:ch1-perf-equation}
+\end{equation}
+
+The prescribed text develops this equation in \bca{10.9} and applies it in
+\bca{10.10}; we use it here as the ledger against which every architectural
+decision in this paper is charged. A processor design is, in this framing,
+a choice about which of the three factors to attack and how much silicon to
+spend attacking it. \Cref{tab:ch1-perf-terms} sets out the two answers side by
+side.
+
+\begin{table}[tb]
+\centering
+\caption[Both processor families obey the same performance equation and disagree only about which\,\ldots]{Both processor families obey the same performance equation and
+disagree only about which factor to buy. The latency-oriented core attacks
+$\mathrm{CPI}$ for a single instruction stream and pays in control area; the
+throughput-oriented core attacks $N_{\mathrm{inst}}$ by amortising one fetch
+over thirty-two lanes and attacks $\mathrm{CPI}$ by substituting another
+thread's work for the stall.}
+\label{tab:ch1-perf-terms}
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+\textbf{Factor of \cref{eq:ch1-perf-equation}} &
+\textbf{Latency-oriented response} &
+\textbf{Throughput-oriented response} \\
+\midrule
+$N_{\mathrm{inst}}$ &
+Compound addressing modes, macro-op fusion, and packed \simd{} extensions that
+retire several element operations per instruction \citep{intel_sdm}. &
+One instruction is fetched, decoded and scheduled on behalf of thirty-two
+lanes, so the front-end cost per useful operation falls by a factor of
+thirty-two \citep{lindholm2008tesla}. \\
+\addlinespace
+$\mathrm{CPI}$ &
+Multi-level caches, branch prediction, speculation, register renaming and
+out-of-order issue, all of which exist to keep one dependent chain moving. &
+Many resident warps and a zero-cost switch between them, so a stalled warp is
+replaced in the issue slot rather than waited upon
+\citep{nickolls2010gpuera}. \\
+\addlinespace
+$f_{\mathrm{clk}}$ &
+Deep pipelines and aggressive circuit design, historically the dominant lever
+until power density stopped it. &
+A deliberately modest clock, because the area and power saved is respent on
+more parallel arithmetic units. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Where the area goes, and why that is rational}
+
+Suppose a workload is one chain of dependent instructions with no exploitable
+parallelism beyond what an instruction window can find. Then
+$N_{\mathrm{inst}}$ is fixed by the algorithm and $f_{\mathrm{clk}}$ by the
+process, and the only remaining lever is $\mathrm{CPI}$. Model it as a
+stall-free base cost plus the cost of long-latency memory operations. Let
+$\mu$ be the fraction of dynamic instructions that miss to main memory, let
+$\tau$ be the memory latency in cycles, and let $\mathrm{CPI}_0$ be the
+stall-free cost. If the core cannot overlap the miss with other work, then
+
+\begin{equation}
+  \mathrm{CPI} \;=\; \mathrm{CPI}_0 \;+\; \mu\,\tau .
+  \label{eq:ch1-cpi}
+\end{equation}
+
+Take, purely as an illustrative assumption, a four-wide machine with
+$\mathrm{CPI}_0 = 0.25$ and a main-memory latency of $\tau = 300$ cycles. With
+no cache at all, so that every memory reference is a miss and, say, one
+instruction in fifty is such a reference, $\mu = 0.02$ and \cref{eq:ch1-cpi}
+gives $\mathrm{CPI} = 0.25 + 0.02 \times 300 = 6.25$: the machine runs
+twenty-five times slower than its own peak. Insert a hierarchy good enough to
+reduce the fraction reaching DRAM tenfold, to $\mu = 0.002$, and
+$\mathrm{CPI} = 0.25 + 0.6 = 0.85$. The hierarchy is therefore worth
+$6.25/0.85 = 7.35\times$ on this assumed workload. That is why a
+latency-oriented core is willing to spend half its area on storage that computes
+nothing: on a single dependent chain, the alternative use of that area --- more
+arithmetic units --- would go idle.
+
+\Cref{fig:ch1-area-budget} draws the resulting allocation for both machines as
+proportional boxes. The numbers in that figure are an assumed hundred-unit
+budget consistent with published block diagrams, not a measured floorplan; the
+conclusion that survives the assumption is the ratio. Under this allocation the
+latency-oriented core devotes $12$ of $100$ units to execution units and the
+throughput-oriented core devotes $40$, a factor of
+$40/12 = 3.33\times$ more of its area to arithmetic. The same allocation makes
+the memory-per-thread comparison stark. A latency-oriented core with
+\num{32}\,KiB of L1 data cache, \num{512}\,KiB of private L2 and a
+\num{2}\,MiB slice of shared L3, running two hardware threads, owns
+$(32 + 512 + 2048)/2 = 1296$\,KiB of cache per thread. A throughput-oriented
+\sm{} with \num{128}\,KiB of combined L1 and \smem{} shared by $2048$
+resident threads owns $131072/2048 = 64$ bytes per thread: a ratio of
+$1296 \times 1024 / 64 = 20{,}736$. A GPU thread simply does not have a cache
+in the sense a CPU thread does, and \cref{ch:memory} takes that fact as its
+starting point.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+% ---------------- Panel A: latency-optimised core ------------------------
+\node[hdr, anchor=south] at (0.8,7.25) {Latency-optimised core};
+\node[memblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=2.80cm, text width=14mm] at (0,0)    {L2/L3};
+\node[memblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=0.84cm, text width=14mm] at (0,2.80) {L1, TLB};
+\node[ctrlblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=1.54cm, text width=14mm] at (0,3.64) {OoO};
+\node[ctrlblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=0.56cm, text width=14mm] at (0,5.18) {};
+\node[memblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=0.42cm, text width=14mm] at (0,5.74) {};
+\node[alublk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=0.84cm, text width=14mm] at (0,6.16) {ALU};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,1.40) {L2 and L3 slice --- 40};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,3.22) {L1 caches, TLBs --- 12};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,4.41) {Out-of-order engine --- 22};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,5.46) {Branch prediction, fetch --- 8};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,5.95) {Physical register file --- 6};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,6.58) {Execution units --- 12};
+\node[note, anchor=north west, text width=42mm] at (0,-0.15)
+     {Arithmetic: $12/100 = 12\%$ of the budget};
+% ---------------- Panel B: throughput-optimised core ---------------------
+\begin{scope}[xshift=7.6cm]
+\node[hdr, anchor=south] at (0.8,7.25) {Throughput-optimised \sm{}};
+\node[memblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=1.54cm, text width=14mm] at (0,0)    {Reg.\ file};
+\node[memblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=1.26cm, text width=14mm] at (0,1.54) {\smem{}};
+\node[blk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=0.56cm, text width=14mm] at (0,2.80) {};
+\node[ctrlblk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=0.84cm, text width=14mm] at (0,3.36) {Sched.};
+\node[alublk, rounded corners=0pt, anchor=south west, minimum width=16mm,
+      minimum height=2.80cm, text width=14mm] at (0,4.20) {Lanes};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,0.77) {Register file --- 22};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,2.17) {\smem{} and L1 --- 18};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,3.08) {Load/store units --- 8};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,3.78) {Warp schedulers, I-cache --- 12};
+\node[lbl, font=\sffamily\tiny, anchor=west] at (1.75,5.60) {Arithmetic lanes --- 40};
+\node[note, anchor=north west, text width=42mm] at (0,-0.15)
+     {Arithmetic: $40/100 = 40\%$ of the budget};
+\end{scope}
+\end{tikzpicture}
+\caption[Under an assumed hundred-unit area budget, the latency-optimised core spends fifty-two\,\ldots]{Under an assumed hundred-unit area budget, the latency-optimised core
+spends fifty-two units on storage that computes nothing and twelve on
+arithmetic, while the throughput-optimised \sm{} inverts the ratio and spends
+forty on arithmetic; the reader should conclude that the two machines are not
+better and worse versions of one design but opposite answers to the question of
+what a stall costs. Blue is storage, purple is control, orange is arithmetic.}
+\label{fig:ch1-area-budget}
+\end{figure}
+
+\FloatBarrier
+
+\section{Why the free lunch ended}
+\label{sec:ch1-free-lunch}
+
+The latency-oriented design was not merely rational, it was self-improving.
+For three decades, each process generation delivered more transistors
+\citep{moore1965} \emph{and} a faster clock at constant power density, so the
+same architecture ran faster without being redesigned. That regime has a name
+and a paper. This is the material of \bca{12.2.3}.
+
+\subsection{Dennard scaling and its breakdown}
+
+Under ideal scaling \citep{dennard1974}, all linear dimensions and the supply
+voltage shrink by a factor $\kappa > 1$ per generation. Gate capacitance
+scales as $1/\kappa$, supply voltage as $1/\kappa$, and the achievable
+frequency rises as $\kappa$. Dynamic power per device is
+$P_{\mathrm{dev}} = C V_{dd}^2 f_{\mathrm{clk}}$, so
+
+\begin{equation}
+  P_{\mathrm{dev}} \;\propto\;
+  \frac{1}{\kappa}\cdot\frac{1}{\kappa^{2}}\cdot\kappa
+  \;=\; \frac{1}{\kappa^{2}} ,
+  \label{eq:ch1-dennard}
+\end{equation}
+
+while device density rises as $\kappa^{2}$. The product is unity: power per
+unit area is invariant, which is precisely why a chip could be filled with a
+faster, larger machine every generation at no thermal cost.
+
+The invariance depends entirely on $V_{dd}$ scaling with dimension. It cannot.
+Subthreshold leakage grows exponentially as the threshold voltage falls, so
+below roughly one volt the threshold, and with it the supply, stops scaling.
+Freeze $V_{dd}$ in \cref{eq:ch1-dennard} and the same algebra gives
+$P_{\mathrm{dev}} \propto (1/\kappa)\cdot 1 \cdot \kappa = 1$, constant per
+device, against a device density still rising as $\kappa^{2}$. Power density
+therefore grows by $\kappa^{2}$ per generation. Taking the customary
+$\kappa = 1.4$, that is a factor of $1.96$ each time, and
+\cref{fig:ch1-dennard} shows what five generations of that compounding
+implies. The architectural consequence is dark silicon: a fraction of the
+transistors on a die cannot be switched simultaneously within the thermal
+budget \citep{esmaeilzadeh2011dark}. Once frequency and single-core complexity
+are both capped, the only remaining use for the extra transistors is
+replication, and the industry pivoted to multicore.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  xlabel={Process generations after the breakdown},
+  ylabel={Relative power density},
+  xtick={0,1,2,3,4,5},
+  ymin=0, ymax=32,
+  bar width=9pt,
+  legend pos=north west,
+]
+\addplot[draw=simtgreen, fill=simtgreen!35] coordinates
+  {(0,1) (1,1) (2,1) (3,1) (4,1) (5,1)};
+\addlegendentry{Classical Dennard scaling}
+\addplot[draw=simtred, fill=simtred!35] coordinates
+  {(0,1) (1,1.96) (2,3.84) (3,7.53) (4,14.76) (5,28.93)};
+\addlegendentry{Constant $V_{dd}$, $\kappa=1.4$}
+\end{axis}
+\end{tikzpicture}
+\caption[With the supply voltage frozen, power density grows as $\kappa^{2}$ per generation, so five\,\ldots]{With the supply voltage frozen, power density grows as $\kappa^{2}$
+per generation, so five generations multiply it by $1.4^{10} = 28.9$; the
+reader should conclude that the transistors kept arriving but the power budget
+to switch them all did not, which is the whole content of the pivot to
+replicated cores.}
+\label{fig:ch1-dennard}
+\end{figure}
+
+\subsection{Amdahl's law, worked}
+
+Replication only helps to the extent the work is parallel, and the bound is
+the oldest result in the field \citep{amdahl1967}. Let $f$ be the fraction of
+the work that must run serially and $1-f$ the fraction that parallelises
+perfectly. Normalise the single-processor time to one. On $p$ processors the
+serial part still costs $f$ and the parallel part costs $(1-f)/p$, so
+
+\begin{equation}
+  S(p) \;=\; \frac{1}{f + \dfrac{1-f}{p}},
+  \qquad
+  \lim_{p\to\infty} S(p) \;=\; \frac{1}{f}.
+  \label{eq:ch1-amdahl}
+\end{equation}
+
+The limit is the part that matters. With $f = 0.05$ the speedup can never
+exceed $20$ no matter how many processors are purchased, and at $p = 1024$ it
+has already reached $1/(0.05 + 0.95/1024) = 19.64$, within two per cent of the
+ceiling: the thousand-and-first processor is worthless.
+\Cref{tab:ch1-amdahl-ceiling} tabulates the arithmetic and
+\cref{fig:ch1-amdahl} plots it. Two consequences follow immediately. First,
+parallel hardware is only worth building for workloads whose serial fraction
+is very small, which is a statement about workloads and not about hardware.
+Second, since the returns saturate, a designer should ask what else the area
+could buy --- which is exactly the question \citet{hill2008amdahl} formalised.
+
+\begin{table}[tb]
+\centering
+\caption[Speedups computed from \cref{eq:ch1-amdahl}]{Speedups computed from \cref{eq:ch1-amdahl}. The reader should
+conclude that the processor count barely matters once it exceeds a few times
+$1/f$: at $f = 0.05$, moving from $64$ to $1024$ processors, a sixteen-fold
+increase in hardware, buys $27\%$ more performance.}
+\label{tab:ch1-amdahl-ceiling}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Serial fraction $f$} & $S(8)$ & $S(64)$ & $S(1024)$ &
+\textbf{Ceiling $1/f$} \\
+\midrule
+$0.5$   & $1.78$ & $1.97$  & $2.00$   & $2$    \\
+$0.1$   & $4.71$ & $8.77$  & $9.91$   & $10$   \\
+$0.05$  & $5.93$ & $15.42$ & $19.64$  & $20$   \\
+$0.01$  & $7.48$ & $39.26$ & $91.18$  & $100$  \\
+$0.001$ & $7.94$ & $60.21$ & $506.18$ & $1000$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={Processors $p$}, ylabel={Speedup $S(p)$},
+  xmode=log, log basis x=2, ymode=log,
+  xmin=1, xmax=1024, ymin=1, ymax=1000,
+  xtick={1,4,16,64,256,1024},
+  xticklabels={1,4,16,64,256,1024},
+  legend pos=north west, legend columns=2,
+]
+\addplot[draw=simtred, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256,384,512,768,1024}]
+  {1/(0.5+0.5/x)};      \addlegendentry{$f=0.5$}
+\addplot[draw=simtorange, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256,384,512,768,1024}]
+  {1/(0.1+0.9/x)};      \addlegendentry{$f=0.1$}
+\addplot[draw=simtpurple, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256,384,512,768,1024}]
+  {1/(0.05+0.95/x)};    \addlegendentry{$f=0.05$}
+\addplot[draw=simtblue, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256,384,512,768,1024}]
+  {1/(0.01+0.99/x)};    \addlegendentry{$f=0.01$}
+\addplot[draw=simtgreen, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256,384,512,768,1024}]
+  {1/(0.001+0.999/x)};  \addlegendentry{$f=0.001$}
+\end{axis}
+\end{tikzpicture}
+\caption[Every Amdahl curve flattens at $1/f$, and it does so at a processor count of only a few\,\ldots]{Every Amdahl curve flattens at $1/f$, and it does so at a processor
+count of only a few times $1/f$; the reader should conclude that a
+thousand-lane machine is pointless unless the serial fraction is driven below
+about one part in a thousand, which is a property of the algorithm rather than
+of the silicon.}
+\label{fig:ch1-amdahl}
+\end{figure}
+
+\subsection{Gustafson's reframing and the multicore correction}
+
+\Cref{eq:ch1-amdahl} assumes the problem size is fixed. \citet{gustafson1988}
+observed that in practice people buy a larger machine to run a larger problem
+in the same time. Fix the time on $p$ processors at one unit and let $f'$ be
+the fraction of \emph{that} time spent serially. The serial part would still
+cost $f'$ on one processor and the parallel part would cost $(1-f')p$, so the
+same work run serially takes $f' + (1-f')p$ and
+
+\begin{equation}
+  S_{\mathrm{scaled}}(p) \;=\; f' + (1-f')\,p \;=\; p - f'(p-1),
+  \label{eq:ch1-gustafson}
+\end{equation}
+
+which is linear in $p$ rather than bounded. With $f' = 0.05$ and $p = 1024$
+the scaled speedup is $0.05 + 0.95 \times 1024 = 972.85$, against the fixed-size
+figure of $19.64$ computed above. The two expressions are not in conflict; they
+answer different questions, and \cref{fig:ch1-gustafson} plots them together
+so the difference is visible rather than rhetorical. The GPU is a Gustafson
+machine: it is bought by people whose problem grows, and it is embarrassed by
+people whose problem does not.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={Processors $p$}, ylabel={Speedup},
+  xmode=log, log basis x=2, ymode=log,
+  xmin=1, xmax=1024, ymin=1, ymax=2000,
+  xtick={1,4,16,64,256,1024},
+  xticklabels={1,4,16,64,256,1024},
+  legend pos=north west,
+]
+\addplot[draw=simtgreen, samples at={1,2,4,8,16,32,64,128,256,512,1024}]
+  {0.05+0.95*x};   \addlegendentry{Gustafson, $f'=0.05$}
+\addplot[draw=simtblue, samples at={1,2,4,8,16,32,64,128,256,512,1024}]
+  {0.5+0.5*x};     \addlegendentry{Gustafson, $f'=0.5$}
+\addplot[draw=simtred, dashed, samples at={1,2,4,8,16,32,64,128,256,512,1024}]
+  {1/(0.05+0.95/x)}; \addlegendentry{Amdahl, $f=0.05$}
+\end{axis}
+\end{tikzpicture}
+\caption[Scaled speedup under \cref{eq:ch1-gustafson} grows linearly in the processor count while\,\ldots]{Scaled speedup under \cref{eq:ch1-gustafson} grows linearly in the
+processor count while the fixed-size speedup of \cref{eq:ch1-amdahl}
+saturates, and at $p=1024$ with the same serial fraction of $0.05$ the
+two differ by a factor of $972.85/19.64 = 49.5$; the reader should conclude
+that a throughput processor is justified by problems that grow, and that any
+speedup claim is meaningless until it states which of the two questions it
+answers.}
+\label{fig:ch1-gustafson}
+\end{figure}
+
+\citet{hill2008amdahl} closed the loop by making the hardware budget explicit.
+Let a chip contain $n$ base core equivalents (BCEs) of area, let a core built
+from $r$ BCEs deliver sequential performance $\mathrm{perf}(r)$, and adopt the
+conventional $\mathrm{perf}(r) = \sqrt{r}$ to encode diminishing returns from
+speculation. A symmetric chip then holds $n/r$ such cores and achieves
+
+\begin{equation}
+  S_{\mathrm{sym}}(f, n, r) \;=\;
+  \frac{1}{\dfrac{f}{\sqrt{r}} \;+\; \dfrac{(1-f)\,r}{\sqrt{r}\,n}} .
+  \label{eq:ch1-hillmarty}
+\end{equation}
+
+The first term shrinks with $r$ and the second grows with it, so there is an
+interior optimum whose location depends only on $f$.
+\Cref{fig:ch1-hillmarty} evaluates \cref{eq:ch1-hillmarty} at $n = 256$: at
+$f = 0.1$ the best symmetric design uses fat cores of about $32$ BCEs, while
+at $f = 0.01$ it uses cores of about $3$. This is the formal version of the
+claim that a throughput processor is not simply a better processor. It is the
+correct answer to \cref{eq:ch1-hillmarty} for small $f$, and the wrong answer
+for large $f$, which is why the machine that serves small-$f$ code sits beside,
+and not instead of, the machine that serves large-$f$ code.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={BCEs per core, $r$}, ylabel={$S_{\mathrm{sym}}$ at $n=256$},
+  xmode=log, log basis x=2,
+  xmin=1, xmax=256, ymin=0, ymax=90,
+  xtick={1,2,4,8,16,32,64,128,256},
+  xticklabels={1,2,4,8,16,32,64,128,256},
+  legend pos=north east,
+]
+\addplot[draw=simtgreen, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256}]
+  {1/(0.01/sqrt(x) + 0.99*x/(sqrt(x)*256))};  \addlegendentry{$f=0.01$}
+\addplot[draw=simtpurple, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256}]
+  {1/(0.05/sqrt(x) + 0.95*x/(sqrt(x)*256))};  \addlegendentry{$f=0.05$}
+\addplot[draw=simtred, samples at={1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,256}]
+  {1/(0.10/sqrt(x) + 0.90*x/(sqrt(x)*256))};  \addlegendentry{$f=0.10$}
+\end{axis}
+\end{tikzpicture}
+\caption[Evaluating the Hill and Marty symmetric-multicore expression at a fixed budget of $256$\,\ldots]{Evaluating the Hill and Marty symmetric-multicore expression at a
+fixed budget of $256$ base core equivalents shows the optimal core size sliding
+from roughly $32$ BCEs at a serial fraction of $0.10$ down to about $3$ BCEs at
+$0.01$; the reader should conclude that ``many small cores'' is not an
+ideology but the solution of an optimisation whose answer depends on the
+workload's serial fraction.}
+\label{fig:ch1-hillmarty}
+\end{figure}
+
+\FloatBarrier
+
+\section{The workloads that made a second processor rational}
+\label{sec:ch1-workloads}
+
+A second processor is rational only for workloads with two properties, and it
+is worth stating them separately because they are independent. The first is
+\emph{abundant independent work}: enough parallelism to keep thousands of lanes
+busy, with a serial fraction small enough that \cref{eq:ch1-amdahl} does not
+bite. The second is \emph{tolerance of latency}, achieved either through high
+arithmetic intensity --- many operations per byte fetched, so that the memory
+system is rarely consulted --- or simply through having so much other work
+available that the wait can be filled.
+
+Rendering satisfies both by construction. A frame at
+$1920 \times 1080$ contains $2{,}073{,}600$ pixels, and at $60$ frames per
+second that is $1920 \times 1080 \times 60 = 124{,}416{,}000$ fragment shader
+invocations per second, each of which reads its own inputs and writes its own
+output with no ordering constraint against its neighbours. \Cref{ch:graphics-pipeline}
+argues that this workload shaped every structural feature of the machine, down
+to the width of the lane group.
+
+Dense linear algebra satisfies both, but only if the programmer arranges it to.
+A square matrix multiply
+$\matC \leftarrow \alpha\matA\matB + \beta\matC$ of dimension $N$ performs
+$2N^{3}$ floating-point operations on $3N^{2}$ single-precision words. If every
+word were fetched exactly once, the arithmetic intensity would be
+$\ai = 2N^{3}/(4 \times 3N^{2}) = N/6$ \flopbyte{}, which at $N = 4096$ is
+$682.7$ \flopbyte{}: extravagantly compute-bound. A naive implementation in
+which each output element streams its own row and column fetches $2N$ words per
+output and achieves $\ai \approx 2N^{3}/(4 \times 2N^{3}) = 0.25$ \flopbyte{},
+which is hopelessly memory-bound. The same problem, the same hardware, and a
+factor of two thousand seven hundred between them, entirely on account of the
+schedule. That gap is the subject of \cref{ch:sgemm}.
+
+Neural-network training satisfies both because it is dense linear algebra with
+a batch dimension bolted on, and because it tolerates reduced precision, which
+raises effective intensity by shrinking the bytes rather than growing the
+operations \citep{micikevicius2018mixed, kalamkar2019bfloat16}. Its appetite
+for parallelism is the reason the same argument eventually escapes a single
+die \citep{shoeybi2019megatron, narayanan2021efficient}, which is
+\cref{ch:multigpu}. \Cref{tab:ch1-workloads} scores these workloads against the
+two criteria along with a deliberate counterexample.
+
+\begin{table}[tb]
+\centering
+\caption[Scoring candidate workloads against the two criteria shows that the throughput machine is\,\ldots]{Scoring candidate workloads against the two criteria shows that the
+throughput machine is not general-purpose in the way its C compiler suggests:
+a workload failing either column, such as pointer-chasing traversal, is
+correctly left on the latency-oriented core.}
+\label{tab:ch1-workloads}
+\begin{tabularx}{\linewidth}{@{}lXXl@{}}
+\toprule
+\textbf{Workload} & \textbf{Independent work} &
+\textbf{Latency tolerance} & \textbf{Verdict} \\
+\midrule
+Rasterised rendering &
+$1.24\times10^{8}$ independent fragments per second at
+$1920\times1080$ and $60$\,Hz &
+Moderate intensity, but unlimited other fragments to run &
+Suited \\
+\addlinespace
+Dense matrix multiply &
+$N^{2}$ independent outputs, $1.7\times10^{7}$ at $N=4096$ &
+Up to $N/6 = 682.7$ \flopbyte{} if tiled; $0.25$ if not &
+Suited if scheduled \\
+\addlinespace
+Neural-network training &
+Batch $\times$ hidden dimensions, dominated by GEMM &
+High, and raised further by reduced precision
+\citep{micikevicius2018mixed} &
+Suited \\
+\addlinespace
+Linked-structure traversal &
+One dependent chain; the next address is the previous load's result &
+None: every access is exposed &
+Not suited \\
+\addlinespace
+Branch-heavy parsing &
+Ample across inputs, but lanes disagree at every token &
+Serialisation cost dominates, see \cref{ch:divergence} &
+Not suited \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{An honesty clause}
+
+The literature of this period is full of hundred-fold speedup claims, and most
+of them are artefacts of the comparison rather than of the hardware.
+\citet{lee2010debunking} re-tuned fourteen throughput kernels for both a
+contemporary CPU and a contemporary GPU --- adding \simd{}, multithreading and
+cache blocking to the CPU side, which the original claims had usually omitted
+--- and found an average advantage of about $2.5\times$, not $100\times$. The
+methodological rule we adopt from that paper, and apply to our own study in
+\cref{ch:sgemm}, is that a speedup number is meaningless unless the baseline
+received comparable optimisation effort. It is for the same reason that our
+own measurements are reported as a progression of ten GPU implementations
+against each other and against an analytic bound, rather than against an
+untuned CPU.
+
+\FloatBarrier
+
+\section{The bargain stated precisely}
+\label{sec:ch1-bargain}
+
+Everything so far argues that a throughput processor should exist. It does not
+say what such a processor should look like to a programmer. The distinctive
+answer that NVIDIA's Tesla architecture gave in 2006, and that every GPU since
+has kept, is the one this paper is named after
+\citep{lindholm2008tesla, nickolls2008scalable}.
+
+\begin{keypoint}{The \simt{} bargain}
+\textbf{Clause one (what the hardware provides).} The programmer writes
+ordinary scalar code for a single thread. Each thread appears to have its own
+program counter, its own registers, and its own control flow; there is no
+vector length in the source, no explicit mask register, and no packing or
+unpacking of lanes. The hardware issues threads in groups of $W = 32$ from one
+instruction fetch and maintains the active-lane mask $m$ itself, disabling
+lanes whose predicate is false and re-enabling them at the reconvergence point.
+
+\textbf{Clause two (what the programmer forfeits).} In exchange, the
+programmer surrenders any guarantee of performance when lanes within a group
+disagree. Divergent control flow is executed by visiting each taken path in
+turn with the other lanes masked off, so an $n$-way branch inside a warp costs
+$n$ traversals. Scattered addresses within a warp are serviced by as many
+memory transactions as there are distinct segments touched. Neither cost is
+visible in the source text.
+\end{keypoint}
+
+The bargain is worth restating in a negative form, because that is the form
+that predicts behaviour: the abstraction is per-thread, but the cost model is
+per-warp. \Cref{lst:ch1-scalar-thread} shows the first clause in the smallest
+possible form. Nothing in that source names thirty-two, and nothing declares a
+mask; both are supplied by the hardware. \Cref{ch:simt-vs-simd} places this
+choice against Flynn's taxonomy and against packed \simd{}, where the vector
+length and the mask are both architecturally visible, and \cref{ch:divergence}
+computes the price of the second clause exactly.
+
+\begin{lstlisting}[
+  caption={{The whole of clause one in seven lines: the kernel is scalar C, the
+  index arithmetic names one element, and the guard is an ordinary
+  \code{if}. The hardware, not the compiler-visible ISA, decides that thirty-two
+  of these run in lockstep and that lanes failing the guard are masked.}},
+  label={lst:ch1-scalar-thread}]
+__global__ void scale_add(int n, float a,
+                          const float* __restrict__ x,
+                          float* __restrict__ y)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)                    // lane-varying predicate: mask, not branch
+        y[i] = a * x[i] + y[i];   // scalar arithmetic; no vector length here
+}
+\end{lstlisting}
+
+\subsection{How much concurrency the bargain requires}
+
+Clause one is only affordable because the machine hides latency by holding
+many warps resident. How many is not a matter of taste; it follows from
+Little's law, which states that the concurrency in a system equals its
+throughput multiplied by its latency.
+
+Consider one warp scheduler. Let a warp issue instructions back to back, let a
+fraction $\mu$ of those instructions be long-latency memory operations of
+latency $\tau$ cycles, and assume first that a warp cannot proceed past such an
+operation until it completes. Over a window of $n$ instructions the warp
+occupies $n$ issue cycles and spends $\mu n \tau$ cycles waiting, so a single
+warp sustains an issue rate of
+
+\begin{equation}
+  \rho_{1} \;=\; \frac{n}{n + \mu n \tau} \;=\; \frac{1}{1 + \mu\tau}
+  \quad\text{instructions per cycle.}
+  \label{eq:ch1-single-warp-rate}
+\end{equation}
+
+Independent warps sharing one issue port add the rate of
+\cref{eq:ch1-single-warp-rate} until the port
+saturates, so $W$ resident warps deliver $\min(1,\, W\rho_{1})$. Requiring the
+port to be busy every cycle, $W\rho_{1} \ge 1$, gives
+
+\begin{equation}
+  W_{\min} \;=\; 1 + \mu\tau .
+  \label{eq:ch1-little}
+\end{equation}
+
+Two refinements matter later. If each warp can keep $\lambda$ independent
+long-latency operations in flight --- memory-level parallelism within a single
+thread, obtained by unrolling so that several loads issue before the first is
+consumed --- the waiting is amortised and the requirement falls to
+$W_{\min}(\lambda) = 1 + \mu\tau/\lambda$. And if the target is a fractional
+issue rate $\rho \le 1$ rather than a full one, the requirement scales to
+$W_{\min} = \rho\,(1 + \mu\tau/\lambda)$. The substitution of instruction-level
+for thread-level parallelism embodied in $\lambda$ is the central result of
+\citet{volkov2008benchmarking} and \citet{volkov2016thesis}, and
+\cref{ch:sm} treats it at length.
+
+Now insert one plausible illustrative pair of numbers, which we label as an
+assumption and not as a measurement: $\tau = 400$ cycles and $\mu = 0.10$, that
+is, one instruction in ten touches memory. With $\lambda = 1$,
+\cref{eq:ch1-little} demands $W_{\min} = 1 + 0.10 \times 400 = 41$ warps
+resident on a single scheduler. A Volta-class \sm{} holds at most $64$ resident
+warps distributed over four schedulers \citep{choquette2018volta,
+nvidia_cuda_guide}, that is $16$ per scheduler, so the assumed workload asks for
+$41/16 = 2.56$ times more warp slots than exist. \Cref{tab:ch1-warps-needed}
+and \cref{fig:ch1-warp-requirement} show how the requirement moves with the
+parameters. The shortfall has exactly three remedies, and they are the
+remaining chapters of this paper: reduce $\mu$ by reusing data on chip
+(\cref{ch:memory}), reduce $\tau$ by servicing the reference from a nearer
+level (\cref{ch:memory} again), or raise $\lambda$ by giving each thread
+independent work (\cref{ch:sm}, and empirically \cref{ch:sgemm}).
+
+\begin{table}[tb]
+\centering
+\caption[Resident warps per scheduler required by \cref{eq:ch1-little} under assumed latencies and\,\ldots]{Resident warps per scheduler required by \cref{eq:ch1-little} under
+assumed latencies and memory-instruction fractions. The reader should conclude
+that thread-level parallelism alone cannot cover a four-hundred-cycle latency
+within a realistic warp-slot budget, and that the per-thread memory-level
+parallelism $\lambda$ is not an optimisation but a necessity.}
+\label{tab:ch1-warps-needed}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{$\lambda = 1$ (one load in flight)}
+& \multicolumn{3}{c}{$\lambda = 4$ (four loads in flight)} \\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+\textbf{Latency $\tau$} & $\mu=0.05$ & $\mu=0.10$ & $\mu=0.20$
+                        & $\mu=0.05$ & $\mu=0.10$ & $\mu=0.20$ \\
+\midrule
+$200$ cycles & $11$ & $21$ & $41$  & $3.5$ & $6$  & $11$ \\
+$400$ cycles & $21$ & $41$ & $81$  & $6$   & $11$ & $21$ \\
+$600$ cycles & $31$ & $61$ & $121$ & $8.5$ & $16$ & $31$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  xlabel={Memory latency $\tau$ (cycles)},
+  ylabel={Required resident warps $W_{\min}$},
+  xmin=0, xmax=600, ymin=0, ymax=130,
+  legend pos=north west,
+]
+\addplot[draw=simtgreen, domain=0:600, samples=2]  {1+0.05*x};
+\addlegendentry{$\mu=0.05$}
+\addplot[draw=simtorange, domain=0:600, samples=2] {1+0.10*x};
+\addlegendentry{$\mu=0.10$}
+\addplot[draw=simtred, domain=0:600, samples=2]    {1+0.20*x};
+\addlegendentry{$\mu=0.20$}
+\addplot[draw=simtgray, dashed, domain=0:600, samples=2] {16};
+\addlegendentry{$16$ slots per scheduler}
+\end{axis}
+\end{tikzpicture}
+\caption[The concurrency demanded by \cref{eq:ch1-little} is linear in the latency, and it crosses\,\ldots]{The concurrency demanded by \cref{eq:ch1-little} is linear in the
+latency, and it crosses the sixteen-warp budget of a single Volta-class
+scheduler \citep{choquette2018volta} at $\tau = 300$ cycles even when only one
+instruction in twenty touches memory; the reader should conclude that occupancy
+is a resource the programmer must budget rather than a property the hardware
+supplies.}
+\label{fig:ch1-warp-requirement}
+\end{figure}
+
+\subsection{Two ways to hide a latency}
+
+There are exactly two mechanisms for preventing a long memory latency from
+appearing in the runtime, and the two processor families in this chapter each
+chose one. \Cref{fig:ch1-latency-hiding} draws them side by side.
+
+The first is to shorten the latency by bringing the data closer, which is what
+a cache hierarchy does. If the level-one hit time is $t_1$, the level-one miss
+fraction is $\mu_1$, and so on, the effective latency is the familiar
+\begin{equation}
+  \tau_{\mathrm{eff}} \;=\; t_1 + \mu_1\bigl(t_2 + \mu_2\,t_{\mathrm{DRAM}}\bigr).
+  \label{eq:ch1-amat}
+\end{equation}
+With the assumed values $t_1 = 4$, $\mu_1 = 0.10$, $t_2 = 20$, $\mu_2 = 0.30$
+and $t_{\mathrm{DRAM}} = 400$ cycles, \cref{eq:ch1-amat} gives
+$\tau_{\mathrm{eff}} = 4 + 0.10\,(20 + 0.30 \times 400) = 4 + 14 = 18$ cycles,
+a twenty-two-fold reduction against the raw DRAM figure. The mechanism works
+only when the data is actually reused, and it costs area that computes nothing,
+which is the fifty-two units of \cref{fig:ch1-area-budget}.
+
+The second is to leave the latency alone and find other work, which is
+multithreading. This is the mechanism of \bca{12.4.8}, generalised from the
+two-way simultaneous multithreading of \citet{tullsen1995smt} to the dozens of
+warp contexts a GPU keeps resident. It costs register file rather than cache,
+because every resident thread's architectural state must be held
+simultaneously so that the switch can be free
+\citep{lindholm2008tesla}. \Cref{fig:ch1-stall-timeline} shows the two
+behaviours on the same time axis. Neither mechanism dominates: caching wins
+when there is reuse and little parallelism, multithreading wins when there is
+parallelism and little reuse, and \cref{tab:ch1-ledger} collects the full
+ledger of decisions that follow from picking one.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+% ---------------- Strategy A: shorten tau -------------------------------
+\node[hdr, anchor=south] at (1.1,3.7) {A. Shorten $\tau$: caching};
+\node[alublk, minimum width=20mm] (a0) at (1.1,3.0) {Core};
+\node[memblk, minimum width=20mm] (a1) at (1.1,2.1) {L1 \quad $t_1=4$};
+\node[memblk, minimum width=20mm] (a2) at (1.1,1.2) {L2 \quad $t_2=20$};
+\node[memblk, minimum width=20mm] (a3) at (1.1,0.3) {DRAM \quad $400$};
+\draw[dataflow] (a0) -- (a1);
+\draw[dataflow] (a1) -- (a2);
+\draw[dataflow] (a2) -- (a3);
+\node[note, anchor=north, text width=42mm] at (1.1,-0.15)
+     {$\tau_{\mathrm{eff}} = 18$ cycles. Costs area that computes nothing;
+      works only under reuse.};
+% ---------------- Strategy B: raise concurrency -------------------------
+\begin{scope}[xshift=6.4cm]
+\node[hdr, anchor=south] at (2.4,3.7) {B. Raise concurrency: multithreading};
+\foreach \i/\y in {0/3.25, 1/2.75, 2/2.25, 3/1.75} {
+  \node[cell, minimum width=13mm, minimum height=4mm] (w\i) at (0.7,\y)
+       {W\i};
+}
+\node[note, anchor=north] at (0.7,1.62) {$\vdots$ \ up to $W_{\min}$};
+\node[ctrlblk, minimum width=22mm] (sch) at (3.3,2.5) {Warp scheduler};
+\node[alublk, minimum width=22mm] (lanes) at (3.3,1.4) {$32$ lanes};
+\node[memblk, minimum width=22mm] (dram) at (3.3,0.3) {DRAM \quad $\tau$};
+\foreach \i in {0,1,2,3} { \draw[ctrlflow] (w\i.east) -- (sch.west); }
+\draw[flow] (sch) -- (lanes);
+\draw[dataflow] (lanes) -- (dram);
+\node[note, anchor=north, text width=52mm] at (2.4,-0.15)
+     {$\tau$ unchanged; $W_{\min}=1+\mu\tau/\lambda$ contexts hide it. Costs
+      register file; works only under abundant parallelism.};
+\end{scope}
+\end{tikzpicture}
+\caption[The two strategies are not variations of one idea: caching pays area to reduce $\tau$ and\,\ldots]{The two strategies are not variations of one idea: caching pays area
+to reduce $\tau$ and requires reuse, whereas multithreading leaves $\tau$
+untouched and pays register file to hold $W_{\min}$ contexts, requiring
+parallelism instead; the reader should conclude that the GPU's memory system
+looks impoverished only because its latency problem was solved on the other
+axis.}
+\label{fig:ch1-latency-hiding}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=5.6mm, y=5.6mm]
+% ---- Panel (a): single-threaded latency-oriented core -------------------
+\node[hdr, anchor=west] at (-4.4,1) {(a) One thread, $\tau=8$};
+\node[lbl, anchor=east] at (-0.4,0) {Thread};
+\foreach \c in {0,1} { \node[activecell] at (\c,0) {}; }
+\foreach \c in {2,3,4,5,6,7,8} { \node[inactivecell] at (\c,0) {}; }
+\node[activecell] at (9,0) {};
+\draw[timeaxis] (1.6,0.75) -- (8.4,0.75);
+\node[note, anchor=south] at (5,0.85) {stalled for $\tau$ cycles};
+% ---- Panel (b): five warps on one scheduler -----------------------------
+\node[hdr, anchor=west] at (-4.4,-1.6) {(b) Five warps, same $\tau$};
+\foreach \w/\y/\s in {0/-2.6/0, 1/-3.6/2, 2/-4.6/4, 3/-5.6/6, 4/-6.6/8} {
+  \node[lbl, anchor=east] at (-0.4,\y) {W\w};
+  \foreach \c in {0,...,9} { \node[inactivecell] at (\c,\y) {}; }
+  \pgfmathtruncatemacro{\sb}{\s+1}
+  \node[activecell] at (\s,\y) {};
+  \node[activecell] at (\sb,\y) {};
+}
+\node[lbl, anchor=east] at (-0.4,-7.8) {Issue port};
+\foreach \c in {0,...,9} { \node[activecell] at (\c,-7.8) {}; }
+\node[note, anchor=north west, text width=76mm] at (-4.4,-8.5)
+     {Cycle \(\rightarrow\); green is an issued instruction, grey is an idle
+      slot. Five warps, each offering two cycles of work before it waits,
+      exactly satisfy $W_{\min}=1+\tfrac{1}{2}\times 8 = 5$.};
+\end{tikzpicture}
+\caption[A single-threaded core exposes the whole of a memory latency as idle issue slots, whereas\,\ldots]{A single-threaded core exposes the whole of a memory latency as idle
+issue slots, whereas five warps interleaved on one scheduler keep the issue
+port busy in every cycle of the same wait; the reader should conclude that the
+warp scheduler is not a fairness mechanism but the throughput machine's
+substitute for a cache.}
+\label{fig:ch1-stall-timeline}
+\end{figure}
+
+\begin{table}[tb]
+\centering
+\caption[The design-decision ledger]{The design-decision ledger. Every row is a consequence of the
+latency-versus-throughput choice rather than an independent preference, and the
+reader should conclude that no single row could be transplanted from one column
+to the other without dragging the rest of the column with it.}
+\label{tab:ch1-ledger}
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+\textbf{Decision} & \textbf{Latency-oriented core} &
+\textbf{Throughput-oriented \sm{}} \\
+\midrule
+Branch handling &
+Predict, speculate, and recover on a misprediction; a correct prediction costs
+nothing. &
+No speculation across lanes; a lane-varying branch is executed as a mask and
+both sides are visited \citep{lindholm2008tesla}. \\
+\addlinespace
+Instruction issue &
+Out-of-order, renamed, hundreds of instructions in the window. &
+In-order per warp; parallelism is found between warps, not within one. \\
+\addlinespace
+Cache per thread &
+$1296$\,KiB under the assumptions of \cref{sec:ch1-latency-machine}. &
+$64$ bytes under the same assumptions: smaller by $20{,}736\times$. \\
+\addlinespace
+Context-switch cost &
+Hundreds of cycles: architectural state must be saved and restored. &
+Zero: every resident warp's registers stay live in the register file
+\citep{nickolls2010gpuera}. \\
+\addlinespace
+Hardware threads in flight &
+Two per core, by simultaneous multithreading \citep{tullsen1995smt}. &
+Up to $2048$ threads, or $64$ warps, per \sm{}
+\citep{choquette2018volta}. \\
+\addlinespace
+Register file &
+Small and fast; the compiler spills freely to a nearby cache. &
+Large enough to hold every resident context; a spill has no nearby cache to
+land in. \\
+\addlinespace
+Area on arithmetic &
+$12\%$ of the assumed budget of \cref{fig:ch1-area-budget}. &
+$40\%$ of the same budget. \\
+\addlinespace
+Memory-system objective &
+Minimise average latency. &
+Maximise delivered bandwidth; latency is covered by concurrency. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\FloatBarrier
+
+\section{Contributions and roadmap}
+\label{sec:ch1-roadmap}
+
+This paper makes four contributions. It states the \simt{} bargain as an
+explicit two-clause contract rather than as a description of hardware. It
+traces that contract's ancestry from the fixed-function graphics pipeline to
+the tensor core, showing at each step which clause was being paid for. It pays
+for the argument with a measured ten-version optimisation study of one kernel.
+And it maps the whole discussion onto the prescribed text, previewed in
+\cref{tab:ch1-textbook-preview} and completed in \cref{app:textbook-map}.
+\Cref{fig:ch1-roadmap} shows the shape of the argument.
+
+\Cref{ch:graphics-pipeline} establishes where the machine came from. The
+fixed-function pipeline dedicated separate hardware to vertex and fragment
+processing, and any scene that loaded one stage more than the other left the
+other idle; the unified shader was a load-balancing fix
+\citep{lindholm2001vertexengine, montrym2005geforce6800, blythe2006d3d10} that
+incidentally produced a general parallel computer
+\citep{buck2004brook, owens2007gpgpusurvey, dally2021gpuevolution}.
+\Cref{ch:simt-vs-simd} establishes what is genuinely new in \simt{} by placing
+it against Flynn's taxonomy \citep{flynn1966, flynn1972}, against Cray-style
+vector machines \citep{russell1978cray}, and against packed \simd{} extensions
+\citep{intel_sdm, arm_sve}: the wide datapath is old, and only the decision to
+hide it behind a scalar model is new.
+
+\Cref{ch:sm} establishes the resource-allocation problem inside one streaming
+multiprocessor, treating warp scheduling, register-file capacity and occupancy
+as a single constrained optimisation, and reproducing the result that
+maximising occupancy is not the same as maximising performance
+\citep{volkov2008benchmarking}. \Cref{ch:divergence} establishes the cost of
+clause two: the reconvergence stack, the serialisation penalty of an $n$-way
+branch, the intra-warp deadlock the pre-Volta model permitted, and the
+independent thread scheduling that removed it \citep{choquette2018volta},
+alongside the research alternatives \citep{fung2007dwf, meng2010warpsubdivision,
+diamos2011threadfrontiers, eltantawy2014multipath, eltantawy2016mimd}.
+\Cref{ch:memory} establishes that coalescing is the spatial-locality argument
+of an ordinary cache restated at the granularity of thirty-two simultaneous
+addresses, and that \smem{} is a software-managed cache with a bank-conflict
+hazard. \Cref{ch:cuda} establishes how CUDA encodes exactly those hardware
+facts as grids, blocks and barriers \citep{nickolls2008scalable,
+nvidia_cuda_guide}.
+
+\Cref{ch:sgemm} is the empirical core. It carries single-precision general
+matrix multiply through the ten versions named in
+\cref{tab:ch1-sgemm-versions}, deriving each version's arithmetic intensity
+analytically, predicting its Roofline position
+\citep{williams2009roofline, yang2020hierarchicalroofline}, and then reporting
+what the hardware actually delivered; the gap between prediction and
+measurement is where the architectural content lies. We state plainly here
+that every number this paper measures comes from a single consumer-class GPU,
+that no claim of generality across vendors or generations is intended, and
+that the full protocol --- clocks, compiler version, timing method, repetition
+count and validation --- is given in \cref{app:repro}, with the complete
+kernels in \cref{app:listings}. Where a claim concerns undocumented
+microarchitecture, it is attributed to the microbenchmark study that measured
+it \citep{wong2010demystifying, mei2017memoryhierarchy, jia2018volta,
+jia2019turing, abdelkhalik2022ampere, luo2024hopperbench}.
+
+\Cref{ch:tensor-cores} establishes the domain-specific answer to a kernel that
+has saturated its scalar Roofline: a matrix-multiply-accumulate instruction
+whose operands are register fragments spread across a warp
+\citep{markidis2018tensorcore, sun2023dissectingtensorcore,
+raihan2019tensorcoremodel}, and the numerical bargain that accompanies the
+performance one \citep{ieee754-2019, micikevicius2022fp8}.
+\Cref{ch:multigpu} establishes what happens when a model exceeds one die and
+the interconnect becomes the machine \citep{foley2017nvlink, li2020nvlink}.
+\Cref{ch:conclusion} returns to the two clauses and asks which of them the next
+decade is likely to renegotiate.
+
+\begin{table}[tb]
+\centering
+\caption[The ten implementations of the optimisation study, listed here by name only as a forward\,\ldots]{The ten implementations of the optimisation study, listed here by name
+only as a forward pointer; each version isolates one architectural mechanism,
+and the reader should conclude that the study is organised as a controlled
+sequence rather than as a search for a fast kernel.}
+\label{tab:ch1-sgemm-versions}
+\begin{tabularx}{\linewidth}{@{}rlXl@{}}
+\toprule
+\textbf{\#} & \textbf{Version} & \textbf{Mechanism isolated} &
+\textbf{Explained in} \\
+\midrule
+1  & Naive                  & The per-thread abstraction taken literally & \cref{ch:cuda} \\
+2  & Coalesced              & Address alignment across a warp            & \cref{ch:memory} \\
+3  & \smem{}-tiled          & Software-managed reuse                     & \cref{ch:memory} \\
+4  & Bank-conflict free     & Banked scratchpad scheduling               & \cref{ch:memory} \\
+5  & Register-blocked       & Reuse held in registers, raising $\lambda$ & \cref{ch:sm} \\
+6  & Vectorised             & Wide load instructions                     & \cref{ch:memory} \\
+7  & Double-buffered        & Overlap of transfer with arithmetic        & \cref{ch:sm} \\
+8  & Occupancy-tuned        & The register-versus-warps trade            & \cref{ch:sm} \\
+9  & Tensor-core            & Warp-level matrix multiply-accumulate      & \cref{ch:tensor-cores} \\
+10 & Vendor library         & The tuned reference point                  & \cref{ch:sgemm} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[tb]
+\centering
+\caption[Coarse preview of the prescribed-text coverage]{Coarse preview of the prescribed-text coverage. Each chapter opens
+with its own precise declaration and \cref{app:textbook-map} collects them at
+section granularity; the reader should conclude that the paper spans the
+multiprocessor and graphics-processor material of the prescribed text rather
+than paraphrasing a single section of it.}
+\label{tab:ch1-textbook-preview}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Chapter} & \textbf{Region of \bcabook{} \citep{sarangi2022bca}} \\
+\midrule
+\cref{ch:second-processor}  & \bca{12.1}--\bca{12.3}, \bca{10.9}, \bca{10.10} \\
+\cref{ch:graphics-pipeline} & \bcaapp{B} \\
+\cref{ch:simt-vs-simd}      & \bca{12.1}, \bcaapp{B} \\
+\cref{ch:sm}                & \bca{12.4}, \bcaapp{B} \\
+\cref{ch:divergence}        & \bcaapp{B} \\
+\cref{ch:memory}            & \bca{10}, \bcaapp{B} \\
+\cref{ch:cuda}              & \bcaapp{B} \\
+\cref{ch:sgemm}             & \bca{10.9}, \bcaapp{B} \\
+\cref{ch:tensor-cores}      & \bcaapp{B} \\
+\cref{ch:multigpu}          & \bca{12.5} \\
+\cref{ch:conclusion}        & \bca{12}, \bcaapp{B} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\node[ctrlblk, minimum width=31mm, minimum height=10mm] (b1) at (1.55,0)
+  {\textbf{Ch.\,1}\\ The bargain stated};
+\node[blk, minimum width=31mm, minimum height=10mm] (b2) at (5.05,0)
+  {\textbf{Ch.\,2}\\ Graphics ancestry};
+\node[blk, minimum width=31mm, minimum height=10mm] (b3) at (8.55,0)
+  {\textbf{Ch.\,3}\\ Flynn and vectors};
+\node[ctrlblk, minimum width=31mm, minimum height=10mm] (b4) at (12.05,0)
+  {\textbf{Ch.\,4}\\ The \sm{} as a budget};
+\node[badblk, minimum width=31mm, minimum height=10mm] (b5) at (1.55,-1.9)
+  {\textbf{Ch.\,5}\\ Cost of divergence};
+\node[memblk, minimum width=31mm, minimum height=10mm] (b6) at (5.05,-1.9)
+  {\textbf{Ch.\,6}\\ Memory hierarchy};
+\node[blk, minimum width=31mm, minimum height=10mm] (b7) at (8.55,-1.9)
+  {\textbf{Ch.\,7}\\ CUDA as encoding};
+\node[okblk, minimum width=31mm, minimum height=10mm] (b8) at (12.05,-1.9)
+  {\textbf{Ch.\,8}\\ Measured SGEMM};
+\node[alublk, minimum width=31mm, minimum height=10mm] (b9) at (1.55,-3.8)
+  {\textbf{Ch.\,9}\\ Tensor cores};
+\node[netblk, minimum width=31mm, minimum height=10mm] (b10) at (5.05,-3.8)
+  {\textbf{Ch.\,10}\\ Beyond one die};
+\node[blk, minimum width=31mm, minimum height=10mm] (b11) at (8.55,-3.8)
+  {\textbf{Ch.\,11}\\ Renegotiation};
+\draw[flow] (b1) -- (b2);
+\draw[flow] (b2) -- (b3);
+\draw[flow] (b3) -- (b4);
+\draw[flow] (b4.south) -- (12.05,-0.95) -- (1.55,-0.95) -- (b5.north);
+\draw[flow] (b5) -- (b6);
+\draw[flow] (b6) -- (b7);
+\draw[flow] (b7) -- (b8);
+\draw[flow] (b8.south) -- (12.05,-2.85) -- (1.55,-2.85) -- (b9.north);
+\draw[flow] (b9) -- (b10);
+\draw[flow] (b10) -- (b11);
+\node[note, anchor=north west, text width=100mm] at (0,-4.5)
+  {The four chapters between the taxonomy and the study establish the costs
+   that the study then measures; the green box is the only chapter reporting
+   numbers we produced ourselves.};
+\end{tikzpicture}
+\caption[The argument runs from a statement of the bargain, through its ancestry and its taxonomy\,\ldots]{The argument runs from a statement of the bargain, through its
+ancestry and its taxonomy, into the four chapters that price each clause, and
+converges on a single measured kernel before opening outwards again to tensor
+cores and to multi-die scaling; the reader should conclude that every chapter
+before \cref{ch:sgemm} exists to make a prediction that \cref{ch:sgemm} tests.}
+\label{fig:ch1-roadmap}
+\end{figure}
+
+\FloatBarrier

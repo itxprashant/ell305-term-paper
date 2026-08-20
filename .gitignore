@@ -1,0 +1,48 @@
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.log
+*.lol
+*.lot
+*.out
+*.synctex.gz
+*.toc
+*.nav
+*.snm
+*.vrb
+*.dvi
+*.ps
+*-blx.bib
+*.run.xml
+
+# Editor / local tooling
+.cursor/
+.vscode/
+*.swp
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# CUDA / native build
+experiments/**/*.o
+experiments/**/*.cubin
+experiments/**/*.ptx
+experiments/**/*.sass
+experiments/sgemm/bench
+experiments/sgemm/bench_sm*
+*.exe
+
+# Secrets
+.env
+.env.*
+credentials.json
+*.pem
+*.key

@@ -1,0 +1,608 @@
+% ---------------------------------------------------------------------------
+% Chapter 7 -- the CUDA programming model                budget: 16 pages
+% ---------------------------------------------------------------------------
+\chapter{The Programming Model: CUDA}
+\label{ch:cuda}
+
+\textbookmap{Primary: \bcaapp{B}, specifically \bca{B.4} (computation on a GPU)
+and \bca{B.5} (CUDA programs). Secondary: \bca{12.2.1} (strongly and loosely
+coupled multiprocessing), \bca{12.2.2} (shared memory versus message passing),
+\bca{12.4.3} (memory consistency).}
+
+The four preceding chapters described hardware. This one describes the interface
+through which a programmer is allowed to see it, and the argument of the chapter
+is that the interface is not a convenience layer. Every abstraction in CUDA
+exists because some structure in \cref{ch:sm} or \cref{ch:memory} required it,
+and the abstractions that look arbitrary are the ones that encode a hardware
+guarantee most precisely. We therefore introduce each construct by naming the
+hardware fact it stands for.
+
+\begin{keypoint}{What this chapter claims}
+CUDA's grid-and-block decomposition is not a way of organising loops. It is a
+contract: the programmer promises that blocks are mutually independent, and in
+exchange the hardware promises that the threads of a block are co-resident, so
+that \smem{} and barriers mean something. Scalability across machine widths is a
+consequence of the first clause, and every on-chip optimisation in
+\cref{ch:sgemm} is a consequence of the second.
+\end{keypoint}
+
+\section{Grid, block, thread}
+\label{sec:ch7-hierarchy}
+
+A kernel launch creates a \emph{grid} of \emph{blocks}, each block a group of
+\emph{threads}. All three levels are up to three-dimensional, which is a
+notational convenience for problems with natural two- or three-dimensional index
+spaces and nothing more: the hardware linearises them. This is the decomposition
+of \bca{B.5}, and the two rules that give it force are worth stating as rules
+rather than as description \citep{nickolls2008scalable,nvidia_cuda_guide}.
+
+\begin{keypoint}{The two rules of the programming model}
+\textbf{Rule 1 (block independence).} Blocks within a grid must be able to
+execute in any order, concurrently or sequentially, on any multiprocessor, with
+no communication between them during the kernel. \\[3pt]
+\textbf{Rule 2 (block residency).} All threads of a single block are resident
+simultaneously on one multiprocessor, and remain so until the block completes.
+\end{keypoint}
+
+Rule 1 is what the programmer gives up, and it buys portability across machine
+width: the work distributor of \cref{ch:graphics-pipeline} may place the blocks
+of one grid on four multiprocessors or on a hundred and forty, and the program
+cannot tell the difference except in elapsed time. Rule 2 is what the programmer
+receives, and it buys everything on-chip: a block can allocate \smem{}, because
+the hardware knows the block will not be migrated; and a block can execute a
+barrier, because all its threads are present to arrive at one.
+
+Neither rule is decorative. Break rule 1 --- by having block $i$ spin waiting
+for block $j$ --- and the program can deadlock on a machine too small to hold
+both blocks at once, while running correctly on a larger one. This is the
+sharpest illustration of the difference between the programming model and the
+execution model that \cref{ch:simt-vs-simd} introduced: the model does not
+promise concurrency between blocks, only that concurrency is permitted.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.94, transform shape]
+  % Grid
+  \node[hdr, anchor=west] at (0,4.9) {grid: \code{gridDim} blocks};
+  \foreach \x in {0,...,3} {
+    \foreach \y in {0,1} {
+      \draw[draw=simtpurple!70!black, fill=simtpurple!10, rounded corners=1.5pt]
+        (\x*1.35, 3.55+\y*0.72) rectangle ++(1.15,0.56);
+      \node[note] at (\x*1.35+0.575, 3.83+\y*0.72)
+        {\code{blockIdx}\\(\x,\y)};
+    }
+  }
+  \node[note, anchor=west, text width=3.5cm] at (5.6,4.2)
+    {independent by Rule~1: any order, any multiprocessor};
+
+  % One block expanded
+  \draw[flow] (1.35,3.5) -- (1.9,2.9);
+  \node[hdr, anchor=west] at (0,2.75) {one block: \code{blockDim} threads};
+  \draw[draw=simtpurple!70!black, fill=simtpurple!6, rounded corners=2pt]
+    (0,0.35) rectangle (5.2,2.5);
+  \foreach \x in {0,...,7} {
+    \foreach \y in {0,...,3} {
+      \node[cell, fill=simtorange!14, draw=simtorange!60!black, minimum size=4.6mm]
+        at (0.42+\x*0.6, 0.75+\y*0.5) {};
+    }
+  }
+  \node[note, anchor=west] at (0.15,2.15) {\code{threadIdx}};
+  % warp brackets
+  \draw[brace] (5.35,0.55) -- (5.35,0.95);
+  \node[note, anchor=west, text width=3.6cm] at (5.5,0.75)
+    {threads linearise into warps of 32; see \cref{sec:ch7-warps}};
+
+  % Resources owned per level
+  \begin{scope}[xshift=9.5cm, yshift=0.35cm]
+    \node[hdr, anchor=west] at (0,4.55) {owned at each level};
+    \node[memblk, anchor=west, text width=2.5cm] at (0,3.9)
+      {per thread: registers, local memory};
+    \node[memblk, anchor=west, text width=2.5cm] at (0,2.9)
+      {per block: \smem{}, barriers};
+    \node[memblk, anchor=west, text width=2.5cm] at (0,1.9)
+      {per grid: global, constant, texture};
+    \node[note, anchor=west, text width=2.9cm] at (0,0.85)
+      {Rule~2 is what makes the middle row possible.};
+  \end{scope}
+\end{tikzpicture}
+\caption[The three levels of the CUDA decomposition and the resources each one owns]{The three levels of the CUDA decomposition and the resources each one
+owns. The middle row is the interesting one: \smem{} and barriers exist at block
+scope and nowhere else, because block residency is the only co-location the
+hardware guarantees.}
+\label{fig:ch7-hierarchy}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}llp{0.44\linewidth}@{}}
+\toprule
+\textbf{Built-in} & \textbf{Range} & \textbf{What it corresponds to} \\
+\midrule
+\code{threadIdx} & $0 \le \cdot < \code{blockDim}$ & Position within the block;
+  determines which warp the thread lands in, and therefore its divergence and
+  coalescing behaviour. \\
+\code{blockIdx} & $0 \le \cdot < \code{gridDim}$ & Which independent unit of
+  work this is; the only index the work distributor sees. \\
+\code{blockDim} & launch parameter & Block size; bounded by the maximum
+  resident threads per block, and a term in the occupancy arithmetic of
+  \cref{ch:sm}. \\
+\code{gridDim} & launch parameter & Number of independent units; determines the
+  tail effect of \cref{sec:ch7-scaling}. \\
+\code{warpSize} & 32 on all architectures here & The width the hardware issues
+  at; not a portability guarantee, but in practice fixed. \\
+\bottomrule
+\end{tabular}
+\caption[The built-in variables, read as hardware statements rather than as loop indices]{The built-in variables, read as hardware statements rather than as loop
+indices. Two of the five affect performance through structures the programmer
+cannot address directly.}
+\label{tab:ch7-builtins}
+\end{table}
+
+\section{Scalability is a consequence, and it is not free}
+\label{sec:ch7-scaling}
+
+Rule 1 is usually advertised as transparent scaling. It is worth deriving what
+the transparency actually delivers, because the derivation exposes a cost that
+the advertisement omits.
+
+Take a grid of $G$ blocks on a machine with $P$ multiprocessors, and suppose the
+resource limits of \cref{ch:sm} allow $c$ blocks resident per multiprocessor and
+that every block costs the same time $t$. The machine runs $Pc$ blocks
+concurrently, so the number of \emph{waves} is $\lceil G / (Pc) \rceil$ and the
+elapsed time is
+\begin{equation}
+  T(P) \;=\; \left\lceil \frac{G}{Pc} \right\rceil t .
+  \label{eq:ch7-waves}
+\end{equation}
+The efficiency relative to a perfectly divisible workload is
+\begin{equation}
+  E \;=\; \frac{G}{Pc \left\lceil G/(Pc) \right\rceil}
+  \;=\; \frac{\text{blocks that exist}}{\text{block slots the last wave occupies}} .
+  \label{eq:ch7-tail}
+\end{equation}
+Equality holds exactly when $Pc$ divides $G$. Otherwise the final wave is
+partly empty, and the machine idles through it: this is the \emph{tail effect}.
+Its severity is worst when $G$ is small relative to $Pc$, which is precisely the
+regime of a small problem on a large machine. With $P = 40$, $c = 2$ and
+$G = 100$ blocks, \cref{eq:ch7-tail} gives
+$E = 100/(80 \cdot 2) = 62.5\%$: more than a third of the machine's block slots
+are idle in the second wave, and no amount of kernel optimisation recovers it.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  height=5.6cm,
+  xlabel={multiprocessors $P$},
+  ylabel={efficiency $E$ from \cref{eq:ch7-tail}},
+  xmin=1, xmax=64, ymin=0.3, ymax=1.05,
+  legend style={at={(0.98,0.02)}, anchor=south east},
+]
+\addplot[simtblue, thick, mark=none, samples=64, domain=1:64]
+  {256/(2*x*ceil(256/(2*x)))};
+\addlegendentry{$G = 256$ blocks}
+\addplot[simtorange, thick, dashed, mark=none, samples=64, domain=1:64]
+  {100/(2*x*ceil(100/(2*x)))};
+\addlegendentry{$G = 100$ blocks}
+\end{axis}
+\end{tikzpicture}
+\caption[Efficiency against machine width for a fixed grid, with two resident blocks per\,\ldots]{Efficiency against machine width for a fixed grid, with two resident
+blocks per multiprocessor. The sawtooth is the tail effect: a grid scales
+smoothly only at widths that divide it, and the teeth deepen as the machine
+grows relative to the problem. Transparent scaling means the program still runs,
+not that it still runs efficiently.}
+\label{fig:ch7-tail}
+\end{figure}
+
+The practical consequence for \cref{ch:sgemm} is that the block count must be
+kept comfortably above the machine's block capacity, which sets an upper bound on
+how large a tile may usefully be. A larger tile raises arithmetic intensity, as
+\cref{eq:ch8-ai} will show, but it shrinks $G$, and past some point the tail
+costs more than the reuse gains.
+
+\section{Host, device and the asynchronous launch}
+\label{sec:ch7-host}
+
+A CUDA program is two programs. The host program allocates device memory,
+transfers data, launches kernels and synchronises; the device program is the
+kernel. The separation is a statement about the machine of
+\cref{ch:second-processor}: two processors with separate memories, connected by
+a link far narrower than either one's local bandwidth, which is the constraint
+\cref{ch:multigpu} takes up at scale.
+
+Three properties of the interface matter for everything that follows.
+
+\paragraph{The launch is asynchronous.} Control returns to the host before the
+kernel has run, and often before it has started. This is what allows the host to
+enqueue further work, but it also means that timing a kernel by reading a host
+clock before and after the launch measures the enqueue, not the kernel. The
+timing protocol of \cref{app:repro} uses device events for exactly this reason.
+
+\paragraph{Ordering is per stream.} Operations issued into one stream execute in
+issue order; operations in different streams may overlap. A transfer in one
+stream can therefore proceed while a kernel in another computes, which is the
+coarse-grained analogue of the intra-kernel pipelining that version~7 of the
+measured study performs.
+
+\paragraph{Errors are asynchronous too.} A kernel launch can fail after the
+launch call has returned successfully, so error checking that inspects only the
+launch's return value will miss most faults. Every call in our harness is
+wrapped, and the device is synchronised before any result is believed.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}llll>{\raggedright\arraybackslash}p{0.30\linewidth}@{}}
+\toprule
+\textbf{Space} & \textbf{Scope} & \textbf{Lifetime} & \textbf{Managed by} &
+\textbf{Used in this paper for} \\
+\midrule
+Registers & thread & thread & compiler & accumulators, the reuse layer of
+  \cref{ch:sgemm} \\
+Local & thread & thread & compiler & register spills; backed by global memory
+  and therefore slow \\
+Shared & block & block & programmer & staged input tiles, the software cache of
+  \cref{ch:memory} \\
+Global & grid & application & programmer & the matrices themselves \\
+Constant & grid & application & programmer & broadcast read-only parameters \\
+\bottomrule
+\end{tabular}
+\caption[The memory spaces, with the column that matters last]{The memory spaces, with the column that matters last. Only one row is
+managed by the programmer at block scope, and it is the row every optimisation
+in \cref{ch:sgemm} is organised around.}
+\label{tab:ch7-spaces}
+\end{table}
+
+\section{Mapping the abstraction onto the tile}
+\label{sec:ch7-warps}
+
+The model speaks of threads; the hardware issues warps. The mapping between them
+is fully determined and worth knowing exactly, because it is the mechanism by
+which a choice of block \emph{shape} silently determines both the divergence
+behaviour of \cref{ch:divergence} and the coalescing behaviour of
+\cref{ch:memory}.
+
+Threads are linearised within a block in $x$-major order,
+\begin{equation}
+  t \;=\; \code{threadIdx.x}
+    \;+\; \code{blockDim.x} \cdot \code{threadIdx.y}
+    \;+\; \code{blockDim.x} \cdot \code{blockDim.y} \cdot \code{threadIdx.z},
+  \label{eq:ch7-linearise}
+\end{equation}
+and warp $w$ contains the threads with $\lfloor t/32 \rfloor = w$
+\citep{nvidia_cuda_guide}. Everything follows from that single formula.
+
+Consider two blocks of the same 256 threads, shaped $32 \times 8$ and
+$8 \times 32$. In the first, \code{blockDim.x} is 32, so each warp is exactly one
+row: all 32 lanes share a value of \code{threadIdx.y} and hold 32 consecutive
+values of \code{threadIdx.x}. In the second, \code{blockDim.x} is 8, so one warp
+spans four rows of eight threads. The consequence for an access indexed as
+\code{A[y*N + x]} is immediate: the first shape produces one contiguous run of 32
+words, and the second produces four runs of eight words, separated by $N$.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  % 32 x 8
+  \node[hdr, anchor=west] at (0,3.3) {\code{blockDim} $= (32,8)$: one warp is one row};
+  \foreach \x in {0,...,15} {
+    \node[activecell, minimum size=3.7mm] at (\x*0.38, 2.75) {};
+  }
+  \node[note, anchor=west] at (6.2,2.75) {warp 0 (16 of 32 shown)};
+  \foreach \x in {0,...,15} {
+    \node[cell, fill=simtgray!8, minimum size=3.7mm] at (\x*0.38, 2.3) {};
+  }
+  \node[note, anchor=west] at (6.2,2.3) {warp 1};
+  \draw[draw=simtgreen!70!black, fill=simtgreen!22]
+    (0,1.35) rectangle (6.0,1.7);
+  \node[note, anchor=west] at (6.2,1.52) {one contiguous run of 32 words};
+  \foreach \x in {0,...,15} {
+    \draw[flow, draw=simtgreen!70!black] (\x*0.38, 2.55) -- (\x*0.38, 1.75);
+  }
+
+  % 8 x 32
+  \begin{scope}[yshift=-3.0cm]
+  \node[hdr, anchor=west] at (0,3.3) {\code{blockDim} $= (8,32)$: one warp spans four rows};
+  \foreach \y in {0,...,3} {
+    \foreach \x in {0,...,3} {
+      \node[hotcell, minimum size=3.7mm] at (\x*0.38, 2.75-\y*0.42) {};
+    }
+  }
+  \node[note, anchor=west] at (2.0,2.1) {warp 0 = four rows of eight};
+  \foreach \y in {0,...,3} {
+    \draw[draw=simtred!70!black, fill=simtred!22]
+      (0,1.0-\y*0.0) rectangle (1.5,1.3);
+  }
+  \foreach \y in {0,...,3} {
+    \draw[draw=simtred!70!black, fill=simtred!18]
+      (\y*1.75, 0.55) rectangle (\y*1.75+1.5, 0.9);
+    \node[note] at (\y*1.75+0.75, 0.32) {run \y};
+  }
+  \node[note, anchor=west] at (7.2,0.72)
+    {four runs of eight words, $N$ apart};
+  \end{scope}
+\end{tikzpicture}
+\caption[Two blocks with identical thread counts and different shapes]{Two blocks with identical thread counts and different shapes. Because
+\cref{eq:ch7-linearise} linearises in $x$-major order, the shape decides how many
+memory segments a warp touches, so a decision that looks like formatting is in
+fact the coalescing decision of \cref{ch:memory}.}
+\label{fig:ch7-shapes}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}llc>{\raggedright\arraybackslash}p{0.34\linewidth}@{}}
+\toprule
+\textbf{Shape} & \textbf{Warp 0 contains} & \textbf{Segments} &
+\textbf{Divergence risk} \\
+\midrule
+$32 \times 8$ & $y = 0$, $x = 0 \ldots 31$ & 1 & low: a condition on $y$ is
+  warp-uniform \\
+$16 \times 16$ & $y \in \{0,1\}$, $x = 0 \ldots 15$ & 2 & moderate \\
+$8 \times 32$  & $y \in \{0,1,2,3\}$, $x = 0 \ldots 7$ & 4 & high: a condition
+  on $y$ splits every warp \\
+\bottomrule
+\end{tabular}
+\caption[Consequences of block shape for a row-major access]{Consequences of block shape for a row-major access. The rightmost
+column is the reason block shape belongs in a discussion of divergence as well
+as one of bandwidth: a predicate on the slow-moving index is warp-uniform only
+when the fast-moving index spans at least a full warp.}
+\label{tab:ch7-shapes}
+\end{table}
+
+\section{Synchronisation and its scopes}
+\label{sec:ch7-sync}
+
+The model provides synchronisation at three scopes, and confusing them is the
+most common source of programs that work on one machine and not another.
+
+\paragraph{Block scope: the barrier.} \code{\_\_syncthreads()} blocks until every
+thread of the block has arrived, and makes writes issued before it visible to
+reads issued after it. Two properties are worth stating precisely because they
+are routinely misremembered. It is a barrier for the block only, never for the
+grid; and it must be reached by all threads of the block, so placing it inside
+divergent control flow is undefined.
+
+\paragraph{Warp scope: vote, ballot and shuffle.} These operate on the lanes of
+one warp without touching memory: \code{\_\_shfl\_sync} moves a value between
+lanes' registers, and \code{\_\_ballot\_sync} collects a one-bit predicate from
+every lane into a 32-bit mask, which is the active-lane mask of
+\cref{ch:divergence} made visible to software. They are the fastest
+communication the machine offers, because they use the register file rather than
+any memory. Since independent thread scheduling arrived, the synchronising forms
+are mandatory: the older implicitly-synchronised variants relied on a lockstep
+guarantee the hardware no longer makes, which is exactly the change
+\cref{ch:divergence} described.
+
+\paragraph{Device scope: atomics and fences.} Atomic read-modify-write
+operations on global or \smem{} give correct results under contention, but
+contention is serialised, so an atomic on one address from many warps converts
+parallel work into sequential work. Fences order memory operations without
+synchronising execution, which is the distinction \bca{12.4.3} draws in the
+context of consistency models: a barrier is not a fence and a fence is not a
+barrier, and code that needs both must say both.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}
+  >{\raggedright\arraybackslash}p{0.26\linewidth}ll
+  >{\raggedright\arraybackslash}p{0.32\linewidth}@{}}
+\toprule
+\textbf{Primitive} & \textbf{Scope} & \textbf{Mechanism} &
+\textbf{Relative cost} \\
+\midrule
+\code{\_\_shfl\_sync} & warp & register file & lowest \\
+\code{\_\_ballot\_sync} & warp & register file & lowest \\
+\code{\_\_syncwarp} & warp & scheduler & low \\
+\code{\_\_syncthreads} & block & scheduler + \smem{} & moderate; all threads wait
+  for the slowest \\
+\code{atomicAdd} on \smem{} & block & \smem{} unit & moderate, serialised per
+  address \\
+\code{atomicAdd} on global & device & L2 & high, serialised per address \\
+Kernel boundary & grid & host or stream & highest; the only grid-wide barrier in
+  the base model \\
+\bottomrule
+\end{tabular}
+\caption[Synchronisation primitives ordered by cost]{Synchronisation primitives ordered by cost. The last row is the
+important one: because Rule~1 forbids inter-block communication, a grid-wide
+barrier in the base model means ending the kernel and starting another.}
+\label{tab:ch7-sync}
+\end{table}
+
+\begin{lstlisting}[caption={A block-wide reduction that uses each scope where it
+is cheapest: \smem{} and a barrier to combine across warps, then register-level
+shuffles for the last five steps within one warp.}, label={lst:ch7-reduce}]
+__global__ void reduce(const float* __restrict__ in, float* out, int n) {
+  __shared__ float partial[32];              // one slot per warp
+  const int tid  = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5;
+
+  float v = 0.0f;                            // grid-stride accumulation
+  for (int i = blockIdx.x * blockDim.x + tid; i < n;
+       i += blockDim.x * gridDim.x) v += in[i];
+
+  for (int off = 16; off > 0; off >>= 1)     // warp scope: no memory at all
+    v += __shfl_down_sync(0xffffffff, v, off);
+
+  if (lane == 0) partial[warp] = v;          // block scope: one word per warp
+  __syncthreads();
+
+  if (warp == 0) {
+    v = (lane < (blockDim.x >> 5)) ? partial[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1)
+      v += __shfl_down_sync(0xffffffff, v, off);
+    if (lane == 0) atomicAdd(out, v);        // device scope: once per block
+  }
+}
+\end{lstlisting}
+
+\section{Where CUDA sits in the taxonomy of parallel software}
+\label{sec:ch7-taxonomy}
+
+\bca{12.2.1} and \bca{12.2.2} classify parallel software by how processes
+communicate: shared memory, in which participants read and write common
+locations and synchronise explicitly, or message passing, in which they exchange
+named messages. CUDA is not one of these. It is a different regime at each scope,
+and naming them separately dissolves several apparent contradictions in the
+model.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}llp{0.42\linewidth}@{}}
+\toprule
+\textbf{Scope} & \textbf{Regime} & \textbf{Mechanism and cost} \\
+\midrule
+Within a warp & shared registers & Shuffles and votes; tens of cycles, no memory
+  traffic. Closest thing to free communication in the machine. \\
+Within a block & shared memory & \smem{} plus barriers, in the sense of
+  \bca{12.2.2}; hundreds of cycles at most. \\
+Between blocks & none during a kernel & Rule~1 forbids it. Communication means
+  ending the kernel, so the grid behaves like a bag of independent tasks. \\
+Between devices & message passing & Explicit transfers or a fabric that makes
+  remote memory addressable; the subject of \cref{ch:multigpu}. \\
+\bottomrule
+\end{tabular}
+\caption[CUDA's communication regime by scope]{CUDA's communication regime by scope. The model is a shared-memory
+machine at block scope, an embarrassingly parallel task pool at grid scope, and a
+message-passing system between devices, which is why a single classification of
+``the GPU programming model'' is never accurate.}
+\label{tab:ch7-taxonomy}
+\end{table}
+
+The middle row of \cref{tab:ch7-taxonomy} is what makes the machine tractable,
+and the third is what makes it scalable. It is worth noticing that the two are in
+tension: every optimisation that enlarges a block to increase on-chip sharing
+reduces the number of blocks and therefore worsens the tail effect of
+\cref{eq:ch7-tail}.
+
+\section{A first kernel, analysed}
+\label{sec:ch7-saxpy}
+
+Before the matrix multiply, the simplest useful kernel, so that the analytical
+machinery of \cref{ch:sgemm} can be rehearsed on something with no blocking at
+all.
+
+\begin{lstlisting}[caption={Scaled vector addition, with the launch and the two
+guards that every kernel of this shape needs.}, label={lst:ch7-saxpy}]
+__global__ void saxpy(int n, float a, const float* __restrict__ x,
+                      float* __restrict__ y) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = a * x[i] + y[i];   // guard: n need not divide blockDim
+}
+
+// host side
+const int threads = 256;
+const int blocks  = (n + threads - 1) / threads;   // ceiling division
+saxpy<<<blocks, threads>>>(n, 2.0f, d_x, d_y);
+CUDA_CHECK(cudaGetLastError());                    // launch may fail late
+CUDA_CHECK(cudaDeviceSynchronize());               // and so may execution
+\end{lstlisting}
+
+The kernel performs one multiply and one add per element, and it moves three
+words per element: it reads \code{x}, reads \code{y} and writes \code{y}. Its
+arithmetic intensity is therefore
+\begin{equation}
+  \ai_{\text{saxpy}} \;=\; \frac{2 \text{ FLOP}}{12 \text{ bytes}}
+  \;=\; \frac{1}{6} \approx 0.17~\flopbyte{},
+  \label{eq:ch7-saxpy-ai}
+\end{equation}
+which is two orders of magnitude below any plausible ridge point. The Roofline
+model of \cref{ch:sgemm} therefore predicts, without any measurement, that this
+kernel is bandwidth bound on every machine that exists, that its attainable
+performance is $\peakbw/6$, and that no arithmetic optimisation whatever can
+help it. The only useful questions about a kernel like this are whether its
+accesses are coalesced --- here they are, since consecutive lanes touch
+consecutive words --- and whether enough warps are resident to keep the memory
+system busy.
+
+That is the entire content of the Roofline argument, and it is worth having seen
+it on a kernel where the answer is obvious before meeting one where the answer
+moves by a factor of a hundred.
+
+\section{The geometry the measured study uses}
+\label{sec:ch7-geometry}
+
+The rest of the paper's experimental work is one kernel, and it is convenient to
+fix its notation and its launch configuration here so that \cref{ch:sgemm} can
+refer back rather than redefine.
+
+The computation is $\matC \leftarrow \alpha \matA \matB + \beta \matC$ with all
+three matrices square of dimension $N$ and stored row-major. The tiling notation
+is that of the notation section: a block computes a $B_M \times B_N$ tile of the
+output, the reduction over $K$ advances in steps of $B_K$ with one slab of each
+input staged in \smem{}, and each thread owns a $T_M \times T_N$ sub-tile of the
+output whose accumulators live in registers. A block therefore contains
+\begin{equation}
+  \frac{B_M B_N}{T_M T_N} \quad\text{threads.}
+  \label{eq:ch7-threads}
+\end{equation}
+
+Two configurations recur. The \emph{simple} one has $B_M = B_N = B_K = 32$ and
+$T_M = T_N = 1$: one output element per thread, 1\,024 threads per block. The
+\emph{blocked} one has $B_M = B_N = 128$, $B_K = 8$ and $T_M = T_N = 8$, which
+by \cref{eq:ch7-threads} is 256 threads per block, viewed as a $16 \times 16$
+grid of thread tiles.
+
+Their resource costs follow from arithmetic worth doing explicitly, and one
+point of bookkeeping needs stating first. \Cref{ch:sm} works the occupancy
+programme for compute capability 7.0, which admits 2\,048 resident threads per
+multiprocessor; the platform of \cref{ch:sgemm} is compute capability 7.5, which
+admits 1\,024 \citep{nvidia_cuda_guide}. The method is identical and the
+constants are not, so an occupancy percentage quoted here is not directly
+comparable with one quoted in \cref{ch:sm} unless the generation is checked.
+Halving the resident-thread maximum while leaving the register file at 65\,536
+entries is what makes register-hungry kernels comparatively cheaper on the later
+part: the register ceiling binds at a higher occupancy than it would on Volta.
+
+The simple configuration stages two $32 \times 32$ tiles of four-byte data, so
+\begin{equation}
+  S_{\text{simple}} = 2 \cdot 32 \cdot 32 \cdot 4 = 8\,192~\text{bytes},
+  \label{eq:ch7-smem-simple}
+\end{equation}
+while the blocked configuration stages a $B_K \times B_M$ transposed tile with a
+padded pitch of $B_M + 4$ words and a $B_K \times B_N$ tile without padding:
+\begin{equation}
+  S_{\text{blocked}} = \bigl(8 \cdot 132 + 8 \cdot 128\bigr) \cdot 4
+                     = 8\,320~\text{bytes}.
+  \label{eq:ch7-smem-blocked}
+\end{equation}
+The two footprints are almost identical, which is the point: the blocked
+configuration obtains sixteen times the register-level reuse for one per cent
+more \smem{}. What it spends instead is registers, at least $T_M T_N = 64$ per
+thread for the accumulators alone, and by the occupancy arithmetic of
+\cref{ch:sm} that is what caps its residency.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Quantity} & \textbf{Simple $32^2$} & \textbf{Blocked $128^2$} \\
+\midrule
+Threads per block, from \cref{eq:ch7-threads} & 1\,024 & 256 \\
+Output elements per thread & 1 & 64 \\
+\smem{} per block & 8\,192\,B & 8\,320\,B \\
+Accumulator registers per thread & 1 & 64 \\
+\smem{} reads per multiply-add & 2 & $1/4$ \\
+Blocks per multiprocessor, register limited & 1 (thread limited) & 2 \\
+Theoretical occupancy & 100\% & 50\% \\
+\bottomrule
+\end{tabular}
+\caption[Derived resource cost of the two launch configurations used in \cref{ch:sgemm}, for compute\,\ldots]{Derived resource cost of the two launch configurations used in
+\cref{ch:sgemm}, for compute capability 7.5 limits \citep{nvidia_cuda_guide}.
+The last two rows are the experiment the ladder performs: if occupancy were the
+objective, the left column would win.}
+\label{tab:ch7-geometry}
+\end{table}
+
+The two rows to remember are the last two. The simple configuration reaches full
+theoretical occupancy and the blocked one reaches half, and yet everything in
+\cref{ch:sm} predicts the blocked configuration will be several times faster.
+Whether it is, and by how much, is the first question \cref{ch:sgemm} answers
+with measurement rather than argument.
+

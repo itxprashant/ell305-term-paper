@@ -1,0 +1,56 @@
+% ---------------------------------------------------------------------------
+% Abstract
+% ---------------------------------------------------------------------------
+\chapter*{Abstract}
+\addcontentsline{toc}{chapter}{Abstract}
+\markboth{Abstract}{Abstract}
+
+Between 1996 and 2006 the graphics processor stopped being a rendering
+peripheral and became the second general-purpose processor in the machine. The
+mechanism of that transformation is a specific architectural trade, which we
+call the \emph{\simt{} bargain}: the hardware presents the programmer with an
+abstraction of independent scalar threads, and in exchange it reserves the
+right to execute those threads thirty-two at a time from a single instruction
+fetch. The programmer is relieved of vector packing and mask arithmetic. The
+programmer gives up any performance guarantee when lanes within a group
+disagree about where to go next.
+
+This paper states the bargain precisely and then follows its consequences
+through the whole machine. We begin with the economic argument for a second
+kind of processor --- why a latency-optimised core spends its transistor budget
+on prediction and caching while a throughput-optimised one spends it on
+arithmetic and registers --- and then trace the lineage of the modern
+streaming multiprocessor back through the fixed-function graphics pipeline,
+whose load-imbalance problem the unified shader solved and whose solution
+accidentally produced a parallel computer. Placing \simt{} against Flynn's
+taxonomy, against Cray-style vector machines, and against packed \simd{}
+extensions such as SSE shows exactly which part of the design is new: not the
+wide datapath, which is old, but the decision to hide that datapath behind a
+scalar programming model and to absorb divergence in hardware.
+
+Four chapters then pay out the consequences. The streaming multiprocessor
+chapter treats warp scheduling, the register file, and occupancy as a single
+resource-allocation problem, and reproduces the result of Volkov and Demmel
+that maximising occupancy is not the same thing as maximising performance. The
+divergence chapter is the cost side of the ledger: the reconvergence stack,
+the serialisation penalty of an $n$-way branch, the intra-warp deadlock that
+the pre-Volta model permitted, and the per-thread program counters that Volta
+introduced to eliminate it. The memory chapter argues that coalescing is
+nothing more exotic than the spatial-locality argument of a conventional cache
+restated at the granularity of thirty-two simultaneous addresses, and that
+shared memory is a software-managed cache with a bank-conflict hazard the
+programmer must schedule around. The programming-model chapter shows how CUDA
+encodes precisely those hardware facts as grids, blocks, and barriers.
+
+The empirical core of the paper is a measured optimisation study. We take one
+kernel, single-precision general matrix multiply, and carry it through ten
+successive versions --- naive, coalesced, shared-memory tiled, bank-conflict
+free, register-blocked, vectorised, double-buffered, occupancy-tuned,
+tensor-core, and vendor library --- deriving the arithmetic intensity of each
+analytically, predicting its Roofline position, and then reporting what the
+hardware actually delivered. The gap between the two is where the
+architectural content lies. The study closes the loop with the final two
+chapters: tensor cores as the domain-specific answer to a kernel that
+saturates its scalar Roofline, and NVLink as the answer to a model that
+exceeds a single die's reticle limit while still pretending, to the
+programmer, to be one parallel machine.

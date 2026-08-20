@@ -1,0 +1,157 @@
+% ---------------------------------------------------------------------------
+% Appendix B -- complete kernel listings                budget: absorbs slack
+%
+% The listings are pulled directly from the files that were compiled and run,
+% so the appendix cannot drift out of step with the experiment.
+% ---------------------------------------------------------------------------
+\chapter{Complete Kernel Listings}
+\label{app:listings}
+
+\Cref{ch:sgemm} shows only the fifteen or twenty lines of each kernel that carry
+the idea under discussion. This appendix gives the complete sources, included
+directly from the files in \code{experiments/sgemm} that the compiler saw, so
+that what is printed here is what was measured. The line numbers are those of
+the source files.
+
+Two conventions used throughout the sources are worth restating. The block tile
+of the output is $B_M \times B_N$ with reduction depth $B_K$, and each thread
+owns a $T_M \times T_N$ sub-tile whose accumulators live in registers, exactly
+as defined in \cref{ch:cuda}. The tile of $\matA$ is staged transposed, because
+the inner loop reads a column of it per value of $k$; the row pitch of that
+transposed tile is padded, for the bank-conflict reason derived in
+\cref{ch:memory} and measured in \cref{ch:sgemm}.
+
+\section{Versions 1 to 8: the single-precision ladder}
+\label{sec:appB-kernels}
+
+This file contains the naive kernel, the coalesced remapping, the tiled kernel,
+the padded transposed variant used for the bank-conflict experiment, the
+register-blocked kernel, its vectorised form, and the double-buffered form that
+the geometry sweep of version~8 instantiates at four different tile shapes.
+
+\lstinputlisting[
+  basicstyle=\ttfamily\tiny,
+  caption={\code{experiments/sgemm/kernels.cuh}: versions 1 to 8 of the ladder.},
+  label={lst:appB-kernels}
+]{../experiments/sgemm/kernels.cuh}
+
+\section{Version 9: the matrix-unit kernel}
+\label{sec:appB-wmma}
+
+The warp-synchronous matrix kernel is the one part of the apparatus whose
+structure is dictated by the hardware rather than chosen by us, so it is worth
+reading alongside \cref{ch:tensor-cores}. Its shape is fixed by three
+constraints: the fragment geometry is $16 \times 16 \times 16$, the instruction
+is issued by a whole warp, and the fragment loads require the \smem{} row pitch
+to be a multiple of eight halves for alignment. One block of four warps
+therefore computes a $64 \times 64$ tile, with warp $w$ owning rows
+$[16w, 16w+16)$ and all 64 columns, which is four accumulator fragments per
+warp.
+
+The kernel body is shown in \cref{lst:ch8-v9}; the surrounding staging,
+epilogue and the once-only format conversion are in the repository file
+\code{experiments/sgemm/kernels\_wmma.cuh}. The epilogue is worth one remark:
+each warp writes its fragments into a distinct sixteen-row slab of a
+block-wide staging buffer, so no serialisation between warps is needed, and the
+buffer is then drained cooperatively so that the write to $\matC$ stays
+coalesced in the sense of \cref{ch:memory}.
+
+\section{The measured Roofline ceilings}
+\label{sec:appB-machine}
+
+Both roofs in \cref{fig:ch8-roofline} are measured rather than quoted. The two
+microbenchmarks below are the whole of that measurement: a streaming triad for
+bandwidth, and a register-resident chain of independent fused multiply-adds for
+arithmetic throughput. The third, for the matrix unit, has the same shape as the
+second with the scalar operation replaced by the tile operation.
+
+\begin{lstlisting}[caption={Streaming bandwidth. The array is far larger than the
+last-level cache, the accesses are 128 bits wide, and the traffic is counted as
+the bytes the hardware actually moves: one read of each input stream and one
+write.}, label={lst:appB-bw}]
+__global__ void bw_triad(const float4* __restrict__ x, float4* __restrict__ y,
+                         float a, long long n4) {
+  long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+  for (; i < n4; i += stride) {
+    float4 xv = x[i];
+    float4 yv = y[i];
+    yv.x += a * xv.x;  yv.y += a * xv.y;
+    yv.z += a * xv.z;  yv.w += a * xv.w;
+    y[i] = yv;
+  }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[caption={Arithmetic throughput. Sixteen independent
+accumulators per thread supply enough instruction-level parallelism that the
+measurement reflects issue rate rather than the latency of a dependent chain.
+The guarded store is never executed, but the compiler cannot prove it, so the
+arithmetic is not eliminated.}, label={lst:appB-fma}]
+__global__ void fma_peak(float* __restrict__ sink, int iters, float seed) {
+  float a[16];
+  float b = seed + threadIdx.x * 1e-3f;
+  float c = seed * 0.5f + 1.0f;
+  #pragma unroll
+  for (int i = 0; i < 16; ++i) a[i] = seed + i;
+
+  for (int it = 0; it < iters; ++it) {
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) a[i] = fmaf(a[i], b, c);
+  }
+
+  float s = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 16; ++i) s += a[i];
+  if (s == 1.2345678e30f) sink[0] = s;
+}
+\end{lstlisting}
+
+\section{The timing protocol in code}
+\label{sec:appB-timing}
+
+The protocol described in \cref{sec:ch8-protocol} and \cref{app:repro} is
+implemented once, in the harness, so that it cannot vary between versions or
+between runs.
+
+\begin{lstlisting}[caption={The timing routine. Warm-up runs are discarded, each
+timed run gets its own event pair so that the distribution rather than an
+aggregate is available, and the caller reports the median.},
+label={lst:appB-timing}]
+template <typename LaunchFn>
+inline Timing time_kernel(LaunchFn launch, int warmup, int iters) {
+  cudaEvent_t start, stop;
+  CUDA_CHECK(cudaEventCreate(&start));
+  CUDA_CHECK(cudaEventCreate(&stop));
+
+  for (int i = 0; i < warmup; ++i) launch();
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> samples;
+  samples.reserve(iters);
+  for (int i = 0; i < iters; ++i) {
+    CUDA_CHECK(cudaEventRecord(start));
+    launch();
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    float ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    samples.push_back(ms);
+  }
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaEventDestroy(start));
+  CUDA_CHECK(cudaEventDestroy(stop));
+  return summarise(samples);   // median, minimum, maximum, count
+}
+\end{lstlisting}
+
+Verification is implemented in the same header. Every version's output is
+compared elementwise against the vendor-library reference over the whole
+matrix; both the maximum absolute error and the relative Frobenius error
+$\lVert X - X_{\text{ref}} \rVert_F / \lVert X_{\text{ref}} \rVert_F$ are
+recorded, and a row that fails its tolerance is still written to the results
+file and marked as failing rather than quietly dropped. The tolerances
+themselves are stated in \cref{app:repro}: they differ between the
+single-precision versions, where only summation order varies, and the
+half-precision version, which computes a different function.

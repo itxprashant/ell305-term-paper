@@ -1,0 +1,286 @@
+% ---------------------------------------------------------------------------
+% Appendix A -- prescribed-text coverage map (course form Q8)   budget: 8 pages
+% ---------------------------------------------------------------------------
+\chapter{Prescribed-Text Coverage Map}
+\label{app:textbook-map}
+
+The course registration form asks which chapters, sections and subsections of
+the prescribed text this term paper spans, and how. This appendix answers that
+question exactly. The prescribed text is S.~R.~Sarangi, \bcabook{}, version
+3.07 \citep{sarangi2022bca}; section numbers and page numbers below refer to
+that version. Every chapter of this paper also opens with its own
+\emph{prescribed-text coverage} declaration, and the tables here are the
+consolidation of those declarations.
+
+\section{Summary answer}
+\label{sec:appA-summary}
+
+\paragraph{Primary coverage.}
+\bcaapp{B}, \emph{Graphics Processors} (pp.~751--762), in full: \bca{B.1} with
+all three subsections, \bca{B.2} with all three subsections, \bca{B.3},
+\bca{B.4} and \bca{B.5}. Together with \bca{12.5}, \emph{SIMD
+Multiprocessors} (pp.~612--620), in full: \bca{12.5.1} through \bca{12.5.5}.
+These two bodies of material are not merely cited but expanded: the paper
+supplies the derivations, diagrams and measurements that the appendix's eleven
+pages compress.
+
+\paragraph{Strong secondary coverage.}
+\bca{12.2.2} (shared memory versus message passing), \bca{12.2.3} (Amdahl's
+law), \bca{12.3} (the design space of multiprocessors, hence Flynn's
+taxonomy), \bca{12.4.8} (multithreaded processors, which is the latency-hiding
+mechanism the \simt{} model depends on), \bca{12.4.3} (memory consistency, for
+the synchronisation semantics of the programming model), and \bca{12.6} with
+its three subsections (interconnection networks, bisection bandwidth, network
+diameter, topologies).
+
+\paragraph{Supporting coverage.}
+\bca{11.1} with \bca{11.1.6}--\bca{11.1.8} and \bca{11.2}--\bca{11.3}
+(locality and caches: memory coalescing is the spatial-locality argument of
+\bca{11.1.8} restated for thirty-two simultaneous addresses, and \smem{} is a
+software-managed instance of the hierarchy of \bca{11.1.7});
+Chapter~8, chiefly \bca{8.2} and \bca{8.4}--\bca{8.5} (the arithmetic
+performed inside a tensor core, including the rounding treatment of
+\bca{8.4.2}--\bca{8.4.3}); \bca{10.9} and \bca{10.10} with \bca{10.10.5} (the
+performance equation, power, and the energy-delay-squared metric used to
+justify domain-specific units); \bca{12.1.1}--\bca{12.1.2} (Moore's law and
+its implications); and \bca{13.7.1} (PCI Express, the default off-package
+interconnect against which NVLink is compared).
+
+\paragraph{Not covered.}
+The paper does not touch the assembly-language chapters
+(\bca{3}--\bca{6}), the sequential processor-design and pipelining material of
+\bca{9}--\bca{10.8}, virtual memory (\bca{11.4}), cache coherence protocols in
+detail (\bca{12.4.5}--\bca{12.4.7}), or storage devices (\bca{13.8}). Where
+this paper needed a concept from those chapters --- the performance equation,
+for instance --- it is listed as supporting coverage above rather than claimed
+as a topic.
+
+\section{Prescribed text to paper}
+\label{sec:appA-forward}
+
+\Cref{tab:appA-forward} is the mapping the form asks for, read in the
+direction of the textbook. The final column states \emph{how} the material is
+used, distinguishing four relationships: \emph{expanded}, where this paper
+develops the textbook's treatment at greater length with derivations and
+figures the text does not contain; \emph{derived}, where the paper works the
+textbook's model quantitatively; \emph{measured}, where the paper supplies
+experimental evidence for a claim the text makes qualitatively; and
+\emph{applied}, where the concept is used as a tool rather than being the
+subject.
+
+\begin{longtable}{@{}llp{0.30\linewidth}p{0.20\linewidth}l@{}}
+\caption[Mapping from the prescribed text to this paper]{Mapping from the prescribed text \citep{sarangi2022bca} to this
+paper. Appendix~B and \bca{12.5} are covered in full and expanded; the
+remaining entries are the concepts the argument depends on.}
+\label{tab:appA-forward}\\
+\toprule
+\textbf{Section} & \textbf{p.} & \textbf{Title} & \textbf{Where} &
+\textbf{How} \\
+\midrule
+\endfirsthead
+\multicolumn{5}{@{}l}{\itshape \Cref{tab:appA-forward} continued from previous page}\\
+\toprule
+\textbf{Section} & \textbf{p.} & \textbf{Title} & \textbf{Where} &
+\textbf{How} \\
+\midrule
+\endhead
+\midrule
+\multicolumn{5}{r@{}}{\itshape continued on next page}\\
+\endfoot
+\bottomrule
+\endlastfoot
+
+\multicolumn{5}{@{}l}{\textbf{Primary: \bcaapp{B}, Graphics Processors}}\\
+\addlinespace[2pt]
+B.1     & 751 & Overview                                   & \cref{ch:graphics-pipeline} & expanded \\
+B.1.1   & 752 & Graphics Applications                      & \cref{ch:graphics-pipeline} & expanded \\
+B.1.2   & 753 & Graphics Pipeline                          & \cref{ch:graphics-pipeline} & expanded \\
+B.1.3   & 754 & Fusion of High Performance Computing and Graphics Computing & \cref{ch:graphics-pipeline}, \cref{ch:second-processor} & expanded \\
+B.2     & 754 & NVIDIA Tesla Architecture                  & \cref{ch:graphics-pipeline} & expanded \\
+B.2.1   & 755 & Work Distribution                          & \cref{ch:graphics-pipeline}, \cref{ch:cuda} & expanded \\
+B.2.2   & 756 & GPU Compute Engines                        & \cref{ch:sm} & expanded \\
+B.2.3   & 756 & Interconnection Network, DRAM Modules, L2 Caches, and ROPs & \cref{ch:memory}, \cref{ch:graphics-pipeline} & expanded \\
+B.3     & 757 & Streaming Multiprocessors                  & \cref{ch:sm}, \cref{ch:divergence}, \cref{ch:tensor-cores} & expanded, measured \\
+B.4     & 758 & Computation on a GPU                       & \cref{ch:cuda}, \cref{ch:sm} & expanded \\
+B.5     & 760 & CUDA Programs                              & \cref{ch:cuda}, \cref{ch:sgemm} & expanded, measured \\
+\addlinespace[4pt]
+
+\multicolumn{5}{@{}l}{\textbf{Primary: \bca{12.5}, SIMD Multiprocessors}}\\
+\addlinespace[2pt]
+12.5    & 612 & SIMD Multiprocessors                       & \cref{ch:simt-vs-simd} & expanded \\
+12.5.1  & 613 & SIMD -- Vector Processors                  & \cref{ch:simt-vs-simd} & expanded \\
+12.5.2  & 614 & Software Interface                         & \cref{ch:simt-vs-simd} & expanded \\
+12.5.3  & 616 & A Practical Example using SSE Instructions & \cref{ch:simt-vs-simd} & expanded \\
+12.5.4  & 618 & Predicated Instructions                    & \cref{ch:simt-vs-simd}, \cref{ch:divergence} & expanded, derived \\
+12.5.5  & 620 & Design of a Vector Processor               & \cref{ch:simt-vs-simd} & expanded \\
+\addlinespace[4pt]
+
+\multicolumn{5}{@{}l}{\textbf{Strong secondary: \bca{12}, Multiprocessor Systems}}\\
+\addlinespace[2pt]
+12.1.1  & 568 & Moore's Law                                & \cref{ch:second-processor} & applied \\
+12.1.2  & 569 & Implications of the Moore's Law            & \cref{ch:second-processor} & applied \\
+12.2.1  & 570 & Strong and Loosely Coupled Multiprocessing & \cref{ch:cuda} & applied \\
+12.2.2  & 571 & Shared Memory vs Message Passing          & \cref{ch:cuda}, \cref{ch:memory}, \cref{ch:multigpu} & applied \\
+12.2.3  & 576 & Amdahl's Law                               & \cref{ch:second-processor}, \cref{ch:multigpu} & derived \\
+12.3    & 578 & Design Space of Multiprocessors            & \cref{ch:simt-vs-simd} & expanded \\
+12.4.3  & 583 & Memory Consistency                         & \cref{ch:cuda} & applied \\
+12.4.8  & 608 & Multithreaded Processors                    & \cref{ch:sm}, \cref{ch:second-processor} & expanded, derived \\
+12.6    & 620 & Interconnection Networks                   & \cref{ch:multigpu} & expanded \\
+12.6.1  & 620 & Overview                                   & \cref{ch:multigpu} & expanded \\
+12.6.2  & 622 & Bisection Bandwidth and Network Diameter   & \cref{ch:multigpu} & derived \\
+12.6.3  & 623 & Network Topologies                         & \cref{ch:multigpu} & derived \\
+\addlinespace[4pt]
+
+\multicolumn{5}{@{}l}{\textbf{Supporting: \bca{11}, The Memory System}}\\
+\addlinespace[2pt]
+11.1.6  & 511 & Utilizing Spatial and Temporal Locality    & \cref{ch:memory} & expanded \\
+11.1.7  & 512 & Exploiting Temporal Locality -- Hierarchical Memory System & \cref{ch:memory} & expanded \\
+11.1.8  & 515 & Exploiting Spatial Locality -- Cache Blocks & \cref{ch:memory} & expanded, derived \\
+11.2    & 517 & Caches                                     & \cref{ch:memory} & applied \\
+11.3    & 532 & The Memory System                          & \cref{ch:memory} & derived \\
+\addlinespace[4pt]
+
+\multicolumn{5}{@{}l}{\textbf{Supporting: \bca{8}, Computer Arithmetic}}\\
+\addlinespace[2pt]
+8.2     & 319 & Multiplication                             & \cref{ch:tensor-cores} & applied \\
+8.4     & 341 & Floating Point Addition and Subtraction    & \cref{ch:tensor-cores} & applied \\
+8.4.2   & 344 & Rounding                                   & \cref{ch:tensor-cores} & derived \\
+8.4.3   & 345 & Implementing Rounding                      & \cref{ch:tensor-cores} & applied \\
+8.5     & 347 & Multiplication of Floating Point Numbers   & \cref{ch:tensor-cores} & applied \\
+\addlinespace[4pt]
+
+\multicolumn{5}{@{}l}{\textbf{Supporting: \bca{10}, performance and power; \bca{13}, I/O}}\\
+\addlinespace[2pt]
+10.9    & 463 & Performance Metrics                        & \cref{ch:second-processor}, \cref{ch:sgemm} & derived, measured \\
+10.9.1  & 463 & The Performance Equation                   & \cref{ch:second-processor} & derived \\
+10.10   & 477 & Power and Temperature Issues              & \cref{ch:tensor-cores} & applied \\
+10.10.5 & 483 & The $ED^2$ Metric                          & \cref{ch:tensor-cores} & applied \\
+13.7.1  & 689 & PCI Express                                & \cref{ch:multigpu} & applied \\
+\end{longtable}
+
+\section{Paper to prescribed text}
+\label{sec:appA-reverse}
+
+\Cref{tab:appA-reverse} reads the same mapping in the other direction, which
+is the more useful form for a reader who wants to know what a given chapter of
+this paper is accountable to.
+
+\begin{longtable}{@{}lp{0.30\linewidth}p{0.42\linewidth}@{}}
+\caption[Mapping from this paper's chapters back to the prescribed text]{Mapping from this paper's chapters back to the prescribed text. A
+chapter's entry lists the sections it is accountable to, primary coverage
+first.}
+\label{tab:appA-reverse}\\
+\toprule
+\textbf{Ch.} & \textbf{This paper} & \textbf{Prescribed-text sections} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Ch.} & \textbf{This paper} & \textbf{Prescribed-text sections} \\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+1  & Why a second kind of processor exists & \bca{12.1}, \bca{12.1.1}, \bca{12.1.2}, \bca{12.2.1}, \bca{12.2.3}, \bca{12.4.8}, \bca{10.9}, \bca{10.9.1}, \bca{10.10} \\
+2  & The graphics pipeline and its ancestry & \bca{B.1}, \bca{B.1.1}, \bca{B.1.2}, \bca{B.1.3}, \bca{B.2}, \bca{B.2.1}, \bca{B.2.2}, \bca{B.2.3} \\
+3  & Flynn, vectors, and where \simt{} differs & \bca{12.3}, \bca{12.5}, \bca{12.5.1}, \bca{12.5.2}, \bca{12.5.3}, \bca{12.5.4}, \bca{12.5.5}, \bca{12.4.8} \\
+4  & The streaming multiprocessor & \bca{B.2.2}, \bca{B.3}, \bca{B.4}, \bca{12.4.8}, \bca{12.3} \\
+5  & Control divergence & \bca{12.5.4}, \bca{12.5}, \bca{B.3}, \bca{B.4}, \bca{12.4.3} \\
+6  & The GPU memory hierarchy & \bca{11.1}, \bca{11.1.6}, \bca{11.1.7}, \bca{11.1.8}, \bca{11.2}, \bca{11.3}, \bca{12.2.2}, \bca{B.2.3} \\
+7  & The programming model: CUDA & \bca{B.4}, \bca{B.5}, \bca{12.2.1}, \bca{12.2.2}, \bca{12.4.3} \\
+8  & A measured optimisation study & \bca{B.5}, \bca{10.9}, \bca{11.1.8}, \bca{11.3}, \bca{12.5.5} \\
+9  & Tensor cores & \bca{8.2}, \bca{8.4}, \bca{8.4.2}, \bca{8.4.3}, \bca{8.5}, \bca{10.10}, \bca{10.10.5}, \bca{B.3} \\
+10 & Multi-GPU, NVLink, scaling out & \bca{12.6}, \bca{12.6.1}, \bca{12.6.2}, \bca{12.6.3}, \bca{12.2.2}, \bca{12.2.3}, \bca{13.7.1} \\
+11 & Conclusion & \bca{12.7}, \bcaapp{B} \\
+\end{longtable}
+
+\section{Where this paper goes beyond the prescribed text}
+\label{sec:appA-beyond}
+
+\bcaapp{B} of the prescribed text describes the Tesla generation of 2006--2008
+in about eleven pages, which is the right length for an appendix and too short
+for the material this paper needs. Four gaps are filled here, and they are
+listed explicitly so that the extent of the extension is visible.
+
+\begin{enumerate}[leftmargin=*,itemsep=3pt]
+  \item \textbf{Eighteen years of microarchitecture.} The prescribed text
+        stops at Tesla. This paper follows the same structure forward through
+        Fermi, Kepler, Volta, Turing, Ampere and Hopper, using the vendor
+        whitepapers and the IEEE Micro architecture papers
+        \citep{choquette2018volta,choquette2021a100,choquette2023hopper} for
+        published parameters, and the microbenchmarking literature
+        \citep{wong2010demystifying,mei2017memoryhierarchy,jia2018volta,jia2019turing,abdelkhalik2022ampere,luo2024hopperbench}
+        for the parameters the vendor does not publish. \Cref{ch:sm} and
+        \cref{ch:memory} carry most of this.
+  \item \textbf{Divergence as a quantitative cost.} \bca{12.5.4} introduces
+        predicated instructions, and \bcaapp{B} notes that threads in a warp
+        execute together. Neither derives the cost. \Cref{ch:divergence}
+        supplies the reconvergence-stack mechanism, a cost model for $n$-way
+        branches and for loops with unequal trip counts, the intra-warp
+        deadlock that the pre-Volta model permitted, and the per-thread
+        program counters that removed it.
+  \item \textbf{Measurement.} The prescribed text is necessarily descriptive.
+        \Cref{ch:sgemm} contributes an experiment: one kernel, ten
+        successive versions, arithmetic intensity derived analytically for
+        each, Roofline position predicted before measurement
+        \citep{williams2009roofline}, and the outcome reported with its
+        protocol in \cref{app:repro}. This is the paper's own contribution
+        rather than an exposition of anyone's text.
+  \item \textbf{The domain-specific turn.} Matrix units postdate the
+        appendix entirely. \Cref{ch:tensor-cores} treats them using the
+        floating-point material of \bca{8.4}--\bca{8.5} for the arithmetic and
+        the power metrics of \bca{10.10} for the efficiency argument, and
+        contrasts the embedded matrix unit with a systolic array
+        \citep{jouppi2017tpu}.
+\end{enumerate}
+
+\section{Other textbooks referred to}
+\label{sec:appA-other}
+
+The prescribed text is the anchor, and the mapping above is complete with
+respect to it. Two textbooks are used as named secondary sources, and because
+the course form asks that any other textbook be fully specified, their
+relevant contents are reproduced here.
+
+\paragraph{Hennessy and Patterson, \hpsix{}, sixth edition
+\citep{hennessy2017quantitative}.}
+Chapter~4, \emph{Data-Level Parallelism in Vector, SIMD, and GPU
+Architectures}, is the direct counterpart to this paper and its section list
+is reproduced below. \Cref{ch:simt-vs-simd} corresponds to \S4.1--\S4.3,
+\cref{ch:sm} and \cref{ch:memory} to \S4.4, and \cref{ch:sgemm} to the
+Roofline material of \S4.4 and \S4.7.
+
+\begin{longtable}{@{}lp{0.66\linewidth}@{}}
+\toprule
+\textbf{\S} & \textbf{Title} \\
+\midrule
+\endfirsthead
+\bottomrule
+\endlastfoot
+4.1  & Introduction \\
+4.2  & Vector Architecture \\
+4.3  & SIMD Instruction Set Extensions for Multimedia \\
+4.4  & Graphics Processing Units \\
+4.5  & Detecting and Enhancing Loop-Level Parallelism \\
+4.6  & Cross-Cutting Issues \\
+4.7  & Putting It All Together: Embedded Versus Server GPUs and Tesla Versus Core i7 \\
+4.8  & Fallacies and Pitfalls \\
+4.9  & Concluding Remarks \\
+4.10 & Historical Perspectives and References \\
+\end{longtable}
+
+\paragraph{Kirk and Hwu, \emph{Programming Massively Parallel Processors},
+third edition \citep{kirk2016pmpp}.}
+Used only for the programming-model chapters, specifically data-parallel
+computing, scalable parallel execution, memory and data locality, performance
+considerations and numerical considerations. These inform \cref{ch:cuda} and
+the optimisation sequence of \cref{ch:sgemm}. The application case studies and
+parallel-pattern chapters of that book are outside this paper's scope.
+
+\paragraph{Course reading list.}
+Two further items named on the course page are cited where relevant but are
+not sources of structure: Kogge's treatment of pipelined computers
+\citep{kogge1981pipelined}, referenced for the pipelining vocabulary used in
+\cref{ch:simt-vs-simd}, and Patterson's account of reduced instruction set
+computers \citep{patterson1985risc}, referenced in
+\cref{ch:second-processor} for the argument that instruction-set
+simplification is a way of buying area for something else.

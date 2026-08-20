@@ -1,0 +1,971 @@
+% ---------------------------------------------------------------------------
+% Chapter 8 -- measured SGEMM optimisation study        budget: 20 pages
+%
+% Every measured number in this chapter arrives through generated files in
+% tables/, produced by experiments/sgemm/make_tables.py from the CSV written by
+% the benchmark driver. Nothing measured is typed into this file by hand.
+% ---------------------------------------------------------------------------
+\chapter{A Measured Optimisation Study of One Kernel}
+\label{ch:sgemm}
+
+\input{tables/sgemm-status}
+
+\textbookmap{Primary: \bca{B.5} (CUDA programs), \bca{10.9} (performance
+metrics). Secondary: \bca{11.1.8} (spatial locality and cache blocks),
+\bca{11.3} (the memory system), \bca{12.5.5} (vector processor design, as the
+model for register blocking).}
+
+The preceding chapters described a machine. This one tests whether the
+description is any good, by using it to make predictions that can be wrong.
+
+The instrument is a single kernel, the general matrix multiply, carried through
+ten successive versions. Each version changes exactly one architectural idea
+relative to its predecessor, so that a difference in measured throughput can be
+attributed to that idea rather than to a bundle of simultaneous edits. For each
+version we derive the arithmetic intensity analytically, predict where the
+Roofline model places it, and only then look at what the hardware delivered.
+The interesting content of the chapter is not the final speedup. It is the set
+of places where the prediction and the measurement disagree, because each
+disagreement points at something the model in the earlier chapters left out.
+
+\begin{keypoint}{What this chapter claims}
+The optimisation sequence for a dense kernel on a \simt{} machine is not a bag
+of tricks. It is a walk through the Roofline plane whose direction is
+determined by the architecture: coalescing moves a kernel up the memory roof
+without moving it right, blocking moves it right by raising reuse, and register
+blocking moves it right again by relocating the reuse from \smem{} into the
+register file. Every step in the ladder below was chosen because the
+architecture predicts its effect, and the measurement is reported whether or
+not it agrees.
+\end{keypoint}
+
+\section{Why one kernel, and why this one}
+\label{sec:ch8-why}
+
+A study that optimises ten different kernels once each measures the
+programmer. A study that optimises one kernel ten times measures the machine.
+We chose the second because the object of interest is the architecture, and
+because holding the arithmetic fixed while varying only the data movement
+isolates the thing the \simt{} bargain actually trades in.
+
+The general matrix multiply earns its place for four reasons. It has a
+textbook-simple mathematical definition, so correctness is checkable to the
+last element. Its arithmetic intensity is not fixed by the problem but chosen
+by the implementation, which is exactly the degree of freedom the Roofline
+model is about. It is the kernel the whole optimisation literature has already
+walked, from Volkov and Demmel's demonstration that registers rather than
+occupancy carry the reuse \citep{volkov2008benchmarking} to the upper-bound
+analyses of Lai and Seznec \citep{lai2013sgemm} and the template library that
+industrialised the result \citep{nvidia_cutlass}, so our numbers can be placed
+in a tradition rather than floating free. And it is the kernel the matrix units
+of \cref{ch:tensor-cores} were built for, which lets the same experiment carry
+the paper from the general-purpose datapath to the domain-specific one.
+
+The computation is
+\begin{equation}
+  \matC \leftarrow \alpha \matA \matB + \beta \matC,
+  \qquad \matA \in \mathbb{R}^{M \times K},\;
+  \matB \in \mathbb{R}^{K \times N},\;
+  \matC \in \mathbb{R}^{M \times N},
+  \label{eq:ch8-gemm}
+\end{equation}
+restricted to the square case $M = N = K$ and to sizes that are exact multiples
+of every tile dimension used. That restriction is deliberate. Boundary
+predication is a real engineering concern and a distraction here: it would put
+a data-dependent branch in the inner loop and thus mix the divergence effects
+of \cref{ch:divergence} into an experiment about memory. We set $\alpha = 1$
+and $\beta = 0$, which makes each kernel idempotent so that repeated timing
+runs cannot accumulate into $\matC$ and drift, while the load of $\matC$ is
+still issued so that the traffic model which counts it stays honest.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}rlll@{}}
+\toprule
+\textbf{v} & \textbf{Version} & \textbf{The one thing that changes} &
+\textbf{Established in} \\
+\midrule
+1  & naive, uncoalesced      & baseline: lane index runs down a column & \cref{ch:cuda} \\
+2  & coalesced index map     & thread-to-output mapping transposed     & \cref{ch:memory} \\
+3  & \smem{} tiled           & reuse staged on chip, factor 32         & \cref{ch:memory} \\
+4  & transposed and padded   & bank-conflict-free tile layout          & \cref{ch:memory} \\
+5  & register blocked        & reuse relocated into registers          & \cref{ch:sm} \\
+6  & vectorised              & 128-bit global and shared accesses      & \cref{ch:memory} \\
+7  & double buffered         & load of tile $t+1$ overlaps compute of $t$ & \cref{ch:sm} \\
+8  & tuned geometry          & tile shape chosen by measurement        & \cref{ch:sm} \\
+9  & matrix unit             & unit of work becomes a tile, not a scalar & \cref{ch:tensor-cores} \\
+10 & vendor library          & the roof a production library reaches   & --- \\
+\bottomrule
+\end{tabular}
+\caption[The ladder]{The ladder. Each row changes one idea relative to the row above it,
+and the final column names the chapter that predicts the change will matter, so
+that this chapter is a test of those chapters rather than an independent
+exercise.}
+\label{tab:ch8-ladder-map}
+\end{table}
+
+\section{The machine model}
+\label{sec:ch8-model}
+
+The Roofline model bounds attainable performance by the lesser of what the
+arithmetic units can retire and what the memory system can supply
+\citep{williams2009roofline}:
+\begin{equation}
+  P \;=\; \min\!\left(\peakflops,\; \peakbw \cdot \ai\right),
+  \label{eq:ch8-roofline}
+\end{equation}
+where $\peakflops$ is the peak arithmetic rate, $\peakbw$ the peak achievable
+bandwidth, and $\ai$ the arithmetic intensity in \flopbyte{}. The two roofs
+meet at the ridge point
+\begin{equation}
+  \ridge \;=\; \frac{\peakflops}{\peakbw},
+  \label{eq:ch8-ridge}
+\end{equation}
+the smallest intensity at which a kernel can in principle saturate the
+arithmetic units. Below $\ridge$ a kernel is bandwidth bound and the only
+useful moves are to raise $\ai$ or to use the bandwidth better; above it,
+bandwidth is no longer the constraint and attention shifts to issue rate,
+register bandwidth and latency hiding.
+
+\subsection{Both roofs are measured, not quoted}
+\label{sec:ch8-roofs}
+
+It is conventional to take $\peakflops$ and $\peakbw$ from a vendor
+specification sheet. We do not, because a theoretical roof produces a plot on
+which no real kernel can ever touch the ceiling, which makes every measured
+point look like a failure and quietly converts the model from an analytical
+tool into a rhetorical one. Instead both ceilings are microbenchmarked on the
+same device, in the same session, under the same clock policy as the kernels
+themselves:
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item $\peakbw$ from a streaming triad over arrays far larger than the
+        last-level cache, using 128-bit accesses and enough resident warps to
+        saturate the memory system. Traffic is counted as the bytes the
+        hardware actually moves, one read of each input stream and one write.
+  \item $\peakflops$ from a long chain of independent fused multiply-adds held
+        entirely in registers, sixteen per thread so that the measurement
+        reflects issue throughput rather than the latency of a dependent chain.
+  \item a third ceiling for the matrix unit, obtained the same way from
+        register-resident matrix multiply-accumulate instructions, which is the
+        roof \cref{ch:tensor-cores} discusses and which version~9 is measured
+        against.
+\end{itemize}
+
+Because these are themselves measurements they are lower bounds on what the
+silicon can do, and we report them as such. \Cref{tab:ch8-platform} gives the
+platform and its measured ceilings.
+
+\input{tables/sgemm-platform}
+
+\subsection{The traffic model}
+\label{sec:ch8-traffic}
+
+Arithmetic intensity is derived, not measured, and the derivation must be
+stated because everything downstream depends on it. A block that computes a
+$B_M \times B_N$ tile of the output reads the corresponding $B_M$ rows of
+$\matA$ and $B_N$ columns of $\matB$. Summing over the grid, $\matA$ is read
+once per column block and $\matB$ once per row block, so for square $N$ the
+compulsory traffic in bytes is
+\begin{equation}
+  Q \;=\; s_{ab}\left(\frac{N^3}{B_N} + \frac{N^3}{B_M}\right)
+        \;+\; 2 s_c N^2,
+  \label{eq:ch8-traffic}
+\end{equation}
+with $s_{ab}$ the size of an element of $\matA$ and $\matB$ and $s_c$ that of
+$\matC$; the second term is one read and one write of the output. The
+arithmetic is $2N^3$ operations, so
+\begin{equation}
+  \ai \;=\; \frac{2N^3}{Q}
+        \;\xrightarrow[\;N \to \infty\;]{}\;
+        \frac{2}{s_{ab}}\left(\frac{1}{B_M} + \frac{1}{B_N}\right)^{-1}
+        \;=\; \frac{B}{s_{ab}} \quad\text{for } B_M = B_N = B.
+  \label{eq:ch8-ai}
+\end{equation}
+The last form is the whole optimisation strategy in one line: with
+single-precision data the asymptotic arithmetic intensity is one quarter of the
+tile edge, so raising reuse means enlarging the tile, and halving the element
+size doubles the intensity for the same tile. An unblocked kernel is the
+$B_M = B_N = 1$ case, which correctly recovers the $2N^3$ element reads of a
+thread that walks a whole row and a whole column per output.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}rlrrrr@{}}
+\toprule
+\textbf{v} & \textbf{Blocking} & $B_M \times B_N$ & $s_{ab}$ &
+$\ai$ & \textbf{\smem{}/block} \\
+\midrule
+1, 2   & none                       & $1 \times 1$     & 4 & 0.25  & 0 \\
+3      & \smem{} tile               & $32 \times 32$   & 4 & 7.94  & 8\,192\,B \\
+4      & \smem{} tile, padded       & $32 \times 32$   & 4 & 7.94  & 8\,448\,B \\
+5, 6   & register blocked           & $128 \times 128$ & 4 & 31.0  & 8\,320\,B \\
+7, 8   & register blocked, buffered & $128 \times 128$ & 4 & 31.0  & 16\,640\,B \\
+9      & matrix unit                & $64 \times 64$   & 2 & 31.0  & 21\,760\,B \\
+\bottomrule
+\end{tabular}
+\caption[Arithmetic intensity $\ai$, in \flopbyte{}, derived from \cref{eq:ch8-ai} at $N = 4096$\,\ldots]{Arithmetic intensity $\ai$, in \flopbyte{}, derived from
+\cref{eq:ch8-ai} at $N = 4096$,
+together with the \smem{} footprint that buys it. These are predictions, not
+measurements. Note that version~9 reaches the same intensity as version~5 with
+a tile of half the edge length, purely because its operands are half the size;
+the two rows are therefore not comparable as computations, only as traffic.}
+\label{tab:ch8-ai}
+\end{table}
+
+Two features of \cref{tab:ch8-ai} matter later. First, versions~1 and~2 have
+identical intensity, so the Roofline predicts that coalescing cannot move
+version~2 to the right at all: any gain must come from using the existing
+bandwidth better, which on this plot is a vertical move up the memory roof.
+Second, the jump from version~4 to version~5 is a factor of four in intensity
+bought with no extra \smem{} at all, because the reuse moves into registers.
+That is the step the machine rewards most, and it is the step that costs
+occupancy.
+
+\section{Protocol}
+\label{sec:ch8-protocol}
+
+The full protocol, including the exact command lines and the device query, is
+in \cref{app:repro}. The four decisions that most affect whether the numbers
+mean anything are worth stating here.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}lp{0.62\linewidth}@{}}
+\toprule
+\textbf{Decision} & \textbf{Why} \\
+\midrule
+Three untimed warm-up runs & So the measurement does not pay for
+just-in-time compilation, first-touch page faults, or a clock ramping up from
+idle. \\
+One event pair per timed run & Gives the whole distribution rather than a
+single aggregate, so the spread is visible and a single anomalous run cannot
+hide. \\
+Median reported, not minimum & The minimum reports whichever run caught the
+highest boost clock and systematically flatters a kernel. Minimum and maximum
+are recorded as well. \\
+Verification before timing is believed & Every version is compared elementwise
+against the vendor library over the whole matrix; both the maximum absolute
+error and the relative Frobenius error are recorded, and a failing row is still
+written and marked as failing rather than silently dropped. \\
+\bottomrule
+\end{tabular}
+\caption[The four protocol decisions that determine whether the reported numbers are trustworthy]{The four protocol decisions that determine whether the reported
+numbers are trustworthy. All four are fixed in the harness rather than left to
+the operator, so they cannot vary between runs.}
+\label{tab:ch8-protocol}
+\end{table}
+
+Two limitations follow from the platform and are stated once here rather than
+hedged repeatedly. The measurements come from a hosted notebook session on a
+consumer-class part, so the clock policy is not under our control and the
+absolute numbers are specific to that session; and the occupancy we report is
+the theoretical occupancy of the launch configuration as computed by the
+runtime from the register and \smem{} footprints, not the achieved occupancy a
+hardware profiler would report \citep{nvidia_nsight_compute}.
+
+\section{Version 1: the naive kernel}
+\label{sec:ch8-v1}
+
+One thread computes one element of $\matC$ by walking a row of $\matA$ and a
+column of $\matB$. The only interesting choice is which index the lane number
+drives, and version~1 makes the wrong one deliberately.
+
+\begin{lstlisting}[caption={Version 1. The lane index drives the row, which is
+the pathological choice: within a warp the 32 lanes hold 32 different rows and
+one common column.}, label={lst:ch8-v1}]
+const int row = blockIdx.x * blockDim.x + threadIdx.x;  // lane -> row
+const int col = blockIdx.y * blockDim.y + threadIdx.y;
+float acc = 0.0f;
+for (int k = 0; k < K; ++k) {
+  acc += A[row * K + k] * B[k * N + col];
+}
+C[row * N + col] = alpha * acc + beta * C[row * N + col];
+\end{lstlisting}
+
+Apply the transaction analysis of \cref{ch:memory}. With \code{blockDim.x} equal
+to 32, a warp is 32 consecutive values of \code{threadIdx.x} at fixed
+\code{threadIdx.y}, so \code{row} varies across the warp and \code{col} does
+not. The three memory operands therefore behave completely differently:
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \code{A[row*K + k]}: 32 addresses separated by $K$ floats. No two fall
+        in the same sector, so one warp instruction becomes 32 transactions and
+        each fetched sector yields four useful bytes out of 32.
+  \item \code{B[k*N + col]}: one address, identical in every lane. This is the
+        broadcast case and is nearly free.
+  \item \code{C[row*N + col]}: 32 addresses $N$ floats apart, again 32
+        transactions.
+\end{itemize}
+
+So the kernel wastes roughly seven eighths of every sector it touches on the
+$\matA$ and $\matC$ streams while achieving the derived intensity of
+\num{0.25}~\flopbyte{} from \cref{tab:ch8-ai}. At that intensity
+\cref{eq:ch8-roofline} predicts a ceiling of $0.25\peakbw$, and the sector
+waste means the kernel should not even reach that. The prediction is therefore
+a throughput far below the memory roof, and the diagnosis is spatial locality,
+not arithmetic.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape]
+  % --- v1: lane index drives the row ---
+  \node[hdr, anchor=west] at (0,4.35) {Version 1: lane index drives the row};
+  \foreach \i in {0,...,7} {
+    \node[cell, fill=simtred!18, draw=simtred!70!black] (a\i) at (\i*0.62, 3.7)
+      {\tiny L\i};
+  }
+  \node[note, anchor=west] at (5.2,3.7) {one warp (8 of 32 lanes shown)};
+  % memory rows
+  \foreach \r in {0,...,3} {
+    \draw[memblk, minimum width=4.9cm, minimum height=0.34cm]
+      (2.15, 2.85-\r*0.44) rectangle ++(0,0);
+  }
+  \foreach \r in {0,...,3} {
+    \draw[draw=simtblue!60!black, fill=simtblue!8]
+      (-0.31, 2.68-\r*0.44) rectangle (5.27, 3.0-\r*0.44);
+    \node[note, anchor=west] at (5.35, 2.84-\r*0.44) {row \r{} of $\matA$};
+    \draw[draw=simtred!70!black, fill=simtred!35]
+      (-0.31+\r*0.0, 2.68-\r*0.44) rectangle (0.0, 3.0-\r*0.44);
+  }
+  \foreach \i in {0,...,3} {
+    \draw[flow, draw=simtred] (a\i.south) -- (-0.15, 3.02-\i*0.44);
+  }
+  \node[note, anchor=west, text width=5.2cm] at (-0.4,0.72)
+    {Each lane touches a different row, so one instruction becomes 32
+     transactions and most of every fetched sector is discarded.};
+
+  % --- v2: lane index drives the column ---
+  \begin{scope}[yshift=-3.4cm]
+  \node[hdr, anchor=west] at (0,4.35) {Version 2: lane index drives the column};
+  \foreach \i in {0,...,7} {
+    \node[cell, fill=simtgreen!18, draw=simtgreen!70!black] (b\i) at (\i*0.62, 3.7)
+      {\tiny L\i};
+  }
+  \draw[draw=simtgreen!70!black, fill=simtgreen!30]
+    (-0.31, 2.9) rectangle (5.27, 3.22);
+  \node[note, anchor=west] at (5.35, 3.06) {one row of $\matB$};
+  \foreach \i in {0,...,7} {
+    \draw[flow, draw=simtgreen!70!black] (b\i.south) -- (\i*0.62, 3.24);
+  }
+  \node[note, anchor=west, text width=5.2cm] at (-0.4,2.1)
+    {Consecutive lanes touch consecutive words, so the warp's 32 addresses
+     collapse into a handful of fully consumed sectors.};
+  \end{scope}
+\end{tikzpicture}
+\caption[Versions~1 and~2 perform identical arithmetic and differ only in which index the lane\,\ldots]{Versions~1 and~2 perform identical arithmetic and differ only in which
+index the lane number drives. The arithmetic intensity is unchanged, so the
+Roofline predicts no rightward movement: the entire benefit of version~2 is
+better use of bandwidth already being paid for, which appears as a vertical
+climb up the memory roof.}
+\label{fig:ch8-thread-map}
+\end{figure}
+
+\section{Version 2: coalescing}
+\label{sec:ch8-v2}
+
+Version~2 changes two lines: \code{col} now takes \code{threadIdx.x} and
+\code{row} takes \code{threadIdx.y}. Nothing else moves. The consequence is
+that the roles of the three streams swap: $\matA$ becomes the broadcast, and
+$\matB$ and $\matC$ become contiguous runs of 32 words which the coalescing
+hardware merges into a small number of fully consumed sectors.
+
+This is the cleanest experiment in the ladder, because the two kernels are
+provably the same computation with the same instruction count and the same
+derived intensity. Any measured difference is attributable to the memory system
+alone. \Cref{fig:ch8-thread-map} shows the two mappings, and the derived
+prediction is a large multiple in throughput with the kernel still pinned to the
+memory roof, at the same horizontal position.
+
+\section{Version 3: shared-memory tiling}
+\label{sec:ch8-v3}
+
+Coalescing exhausts what can be won without changing the traffic. To move right
+on the Roofline the kernel must stop re-reading the same data from DRAM, which
+means staging it on chip. This is the cache-blocking argument of \bca{11.1.8}
+carried out by hand, in the memory the programmer manages.
+
+\begin{lstlisting}[caption={Version 3, the tiled inner loop. The block
+cooperatively stages a $32 \times 32$ tile of each input, then every thread
+performs 32 fused multiply-adds against on-chip data.}, label={lst:ch8-v3}]
+__shared__ float As[TS][TS], Bs[TS][TS];
+float acc = 0.0f;
+for (int kt = 0; kt < K; kt += TS) {
+  As[ty][tx] = A[row * K + (kt + tx)];        // coalesced
+  Bs[ty][tx] = B[(kt + ty) * N + col];        // coalesced
+  __syncthreads();
+  #pragma unroll
+  for (int k = 0; k < TS; ++k) acc += As[ty][k] * Bs[k][tx];
+  __syncthreads();
+}
+\end{lstlisting}
+
+Each element brought on chip is now consumed by 32 threads instead of one, so
+by \cref{eq:ch8-ai} the intensity rises from \num{0.25} to
+\num{7.94}~\flopbyte{}, a factor of nearly 32. Whether that crosses the ridge
+point depends on the machine: with the measured ceilings of
+\cref{tab:ch8-platform} the ridge sits at \sgemmRidge{}~\flopbyte{}, so the
+prediction is that version~3 is still bandwidth bound, though much closer to the
+knee. The barriers are the new cost: two per tile, and every thread in the block
+waits for the slowest.
+
+It is worth noting what version~3 does \emph{not} suffer from. Within a warp
+\code{threadIdx.y} is constant, so \code{As[ty][k]} is a broadcast and
+\code{Bs[k][tx]} spans 32 consecutive words, one per bank. The classic tiled
+kernel is already conflict-free, which is why the padding experiment is a
+separate version rather than a fix applied here.
+
+\section{Version 4: transposed tile and padding}
+\label{sec:ch8-v4}
+
+Version~5 will need to read a whole column of the $\matA$ tile for one value of
+$k$, which requires the tile to be held transposed as $\mathtt{At}[k][m]$.
+Storing it that way turns the cooperative load into a strided \smem{} write, and
+that is where the bank conflict of \cref{ch:memory} appears.
+
+With a row pitch of exactly 32 words, lane $l$ writes to address
+$32 l + \text{const}$, and since the bank index is the word address modulo 32,
+every lane in the warp targets the same bank with a different address. That is a
+32-way conflict: the hardware serialises the access into 32 phases. Padding the
+pitch to 33 words changes the address to $33 l + \text{const}$, whose bank index
+is $l \bmod 32$, so the lanes spread across all 32 banks and the conflict
+vanishes. The cost is one extra word per row, or 128 bytes per tile.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  \node[hdr] at (2.4,3.2) {Pitch 32 words: all lanes hit bank 0};
+  \foreach \i in {0,...,7} {
+    \node[hotcell] at (\i*0.58, 2.6) {\tiny L\i};
+    \draw[flow, draw=simtred] (\i*0.58, 2.4) -- (0.0, 1.75);
+  }
+  \foreach \b in {0,...,7} {
+    \node[cell, fill=simtgray!8] at (\b*0.58, 1.45) {\tiny b\b};
+  }
+  \node[note, anchor=north, text width=4.6cm] at (2.0,1.0)
+    {32 addresses, one bank, 32 serialised phases.};
+
+  \begin{scope}[xshift=7.1cm]
+  \node[hdr] at (2.4,3.2) {Pitch 33 words: one lane per bank};
+  \foreach \i in {0,...,7} {
+    \node[activecell] at (\i*0.58, 2.6) {\tiny L\i};
+    \draw[flow, draw=simtgreen!70!black] (\i*0.58, 2.4) -- (\i*0.58, 1.75);
+  }
+  \foreach \b in {0,...,7} {
+    \node[cell, fill=simtgreen!10] at (\b*0.58, 1.45) {\tiny b\b};
+  }
+  \node[note, anchor=north, text width=4.6cm] at (2.0,1.0)
+    {32 addresses, 32 banks, one phase.};
+  \end{scope}
+\end{tikzpicture}
+\caption[The padding experiment]{The padding experiment. Adding a single word to the row pitch of the
+transposed tile changes the bank index from a constant to a bijection on the
+lane index, converting a 32-way conflict into a conflict-free access. The
+unpadded kernel is retained as a diagnostic row so the cost is measured rather
+than asserted.}
+\label{fig:ch8-padding}
+\end{figure}
+
+Because the point of the version is the conflict rather than the transpose, the
+harness runs both: version~4 with the padding, and an otherwise identical
+diagnostic variant without it. That pair is the controlled experiment, and it
+appears in \cref{tab:ch8-diagnostics} rather than in the ladder table.
+
+\section{Version 5: register blocking}
+\label{sec:ch8-v5}
+
+This is the step with the largest predicted effect and the most interesting
+resource consequences. Instead of one output element, each thread now owns a
+$T_M \times T_N$ sub-tile of $\matC$ and keeps those accumulators in registers.
+The block tile grows to $B_M \times B_N = 128 \times 128$ with reduction depth
+$B_K = 8$, and with $T_M = T_N = 8$ the block needs
+$(128 \times 128)/(8 \times 8) = 256$ threads.
+
+\begin{lstlisting}[caption={Version 5, the innermost loop. Per value of $k$ the
+thread reads $T_M + T_N = 16$ words from \smem{} and performs
+$T_M \times T_N = 64$ fused multiply-adds.}, label={lst:ch8-v5}]
+#pragma unroll
+for (int k = 0; k < BK; ++k) {
+  #pragma unroll
+  for (int m = 0; m < TM; ++m) regA[m] = As[k][threadRow * TM + m];
+  #pragma unroll
+  for (int n = 0; n < TN; ++n) regB[n] = Bs[k][threadCol * TN + n];
+  #pragma unroll
+  for (int m = 0; m < TM; ++m)
+    #pragma unroll
+    for (int n = 0; n < TN; ++n) acc[m][n] += regA[m] * regB[n];
+}
+\end{lstlisting}
+
+Two ratios improve at once. Globally, the tile edge grows from 32 to 128, so by
+\cref{eq:ch8-ai} the intensity rises from \num{7.94} to \num{31.0}~\flopbyte{},
+which crosses the measured ridge point. Locally, the ratio of \smem{} reads to
+arithmetic falls from one word per multiply-add to
+\begin{equation}
+  \frac{T_M + T_N}{T_M \times T_N} \;=\; \frac{16}{64} \;=\; \frac{1}{4},
+  \label{eq:ch8-smem-ratio}
+\end{equation}
+so the on-chip memory system is relieved by a factor of four as well. This is
+the precise sense in which the reuse has moved into the register file, and it is
+the result of \citet{volkov2008benchmarking} restated for one kernel.
+
+\subsection{What it costs}
+\label{sec:ch8-v5-cost}
+
+The accumulators alone need $T_M \times T_N = 64$ registers per thread, plus
+$T_M + T_N = 16$ for the staged operands and a handful for indices and
+addresses. Applying the occupancy arithmetic of \cref{ch:sm} with the published
+limits for compute capability 7.5 --- 65\,536 registers and 1\,024 resident
+threads per multiprocessor \citep{nvidia_cuda_guide} --- and taking a
+conservative 96 registers per thread, a 256-thread block needs
+$256 \times 96 = 24\,576$ registers, so
+\begin{equation}
+  \left\lfloor \frac{65\,536}{24\,576} \right\rfloor = 2 \text{ blocks per multiprocessor}
+  \;\Longrightarrow\;
+  \mathcal{O} = \frac{2 \times 256}{1\,024} = 50\%.
+  \label{eq:ch8-occ}
+\end{equation}
+Version~3, by contrast, runs 1\,024-thread blocks with a handful of registers
+each and reaches full occupancy. So the ladder contains a direct test of the
+occupancy fallacy: if occupancy were the objective, version~3 would beat
+version~5.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+\textbf{v} & \textbf{threads/block} & \textbf{regs/thread} &
+\textbf{\smem{}/block} & \textbf{blocks/\sm{}} & $\mathcal{O}$ \\
+\midrule
+3      & 1\,024 & $\approx$32 & 8\,192\,B  & 1 & 100\% \\
+4      & 1\,024 & $\approx$32 & 8\,448\,B  & 1 & 100\% \\
+5, 6   & 256    & $\approx$96 & 8\,320\,B  & 2 & 50\%  \\
+7, 8   & 256    & $\approx$104 & 16\,640\,B & 2 & 50\%  \\
+\bottomrule
+\end{tabular}
+\caption[Derived occupancy ceilings for compute capability 7.5, using the published\,\ldots]{Derived occupancy ceilings for compute capability 7.5, using the
+published per-multiprocessor limits \citep{nvidia_cuda_guide} and estimated
+register counts; the harness records the actual counts reported by the runtime.
+The table sets up the ladder's test of the occupancy fallacy: the two versions
+with full occupancy are the two with the least reuse.}
+\label{tab:ch8-occupancy}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.85, transform shape]
+  % Output matrix with block tile and thread tile
+  \draw[draw=simtgray!60, fill=simtgray!6] (0,0) rectangle (6.4,4.2);
+  \node[note, anchor=south west] at (0,4.25) {output matrix $\matC$, $N \times N$};
+  % one block tile
+  \draw[draw=simtblue!70!black, fill=simtblue!12] (1.6,1.4) rectangle (3.2,3.0);
+  \node[note, anchor=north] at (2.4,1.36) {block tile $B_M \times B_N = 128^2$};
+  % thread tiles inside
+  \foreach \x in {0,...,3} {
+    \foreach \y in {0,...,3} {
+      \draw[draw=simtorange!70!black, fill=simtorange!14]
+        (1.6+\x*0.4, 1.4+\y*0.4) rectangle ++(0.4,0.4);
+    }
+  }
+  \draw[draw=simtorange, very thick] (2.4,2.2) rectangle ++(0.4,0.4);
+  \node[note, anchor=west] at (3.35,2.4)
+    {one thread: $T_M \times T_N = 8 \times 8$\\accumulators in registers};
+  \draw[flow] (3.3,2.4) -- (2.85,2.4);
+
+  % reduction direction
+  \draw[brace] (6.6,0) -- (6.6,4.2);
+  \node[note, anchor=west, text width=2.4cm] at (6.8,2.1)
+    {reduction over $K$ in steps of $B_K = 8$};
+
+  % staged tiles
+  \begin{scope}[yshift=-2.3cm]
+    \draw[draw=simtblue!70!black, fill=simtblue!12] (1.6,0.1) rectangle (3.2,0.5);
+    \node[note, anchor=west] at (3.35,0.3)
+      {$B_K \times B_N$ tile of $\matB$ in \smem{}};
+    \draw[draw=simtblue!70!black, fill=simtblue!12] (0.9,0.1) rectangle (1.3,1.7);
+    \node[note, anchor=east, text width=1.9cm] at (0.8,0.9)
+      {$B_M \times B_K$ tile of $\matA$, stored transposed};
+  \end{scope}
+\end{tikzpicture}
+\caption[The three-level decomposition that versions~5 to~8 share]{The three-level decomposition that versions~5 to~8 share. The grid
+covers the output in $128 \times 128$ block tiles; within a block each of 256
+threads owns an $8 \times 8$ sub-tile whose accumulators live in registers; the
+reduction walks $K$ in steps of eight, staging one slab of each input in \smem{}
+per step. The global traffic is set by the outer tile and the on-chip traffic by
+the inner one, which is why the two can be tuned independently.}
+\label{fig:ch8-tiling}
+\end{figure}
+
+\section{Version 6: 128-bit accesses}
+\label{sec:ch8-v6}
+
+Version~5 leaves two things on the table. Its global loads move four bytes per
+lane per instruction, so a warp requests 128 bytes when the memory system is
+happy to serve four times that in one transaction; and its \smem{} reads of
+\code{regB} address words $T_N$ apart across consecutive thread columns, which
+with $T_N = 8$ puts four thread columns in each bank and reintroduces a modest
+conflict.
+
+Both are fixed by widening the access to 128 bits. The global loads become
+\code{float4}, so one instruction per lane fetches four consecutive elements and
+a warp requests 512 contiguous bytes; the \smem{} reads become \code{float4} as
+well, quartering the instruction count and letting the hardware service each
+access in its full-width path.
+
+\begin{lstlisting}[caption={Version 6. The arithmetic is untouched; only the
+width of each access changes.}, label={lst:ch8-v6}]
+const float4 v = *reinterpret_cast<const float4*>(
+    &A[(blockRow + r) * K + kt + innerColA4 * 4]);
+As[innerColA4 * 4 + 0][r] = v.x;   // transposed store, one word per bank
+As[innerColA4 * 4 + 1][r] = v.y;
+As[innerColA4 * 4 + 2][r] = v.z;
+As[innerColA4 * 4 + 3][r] = v.w;
+// ... and in the inner loop, four accumulator operands per instruction:
+*reinterpret_cast<float4*>(&regA[m]) =
+    *reinterpret_cast<const float4*>(&As[k][threadRow * TM + m]);
+\end{lstlisting}
+
+The arithmetic intensity does not change, because the same bytes are moved. The
+prediction is therefore a purely vertical move: version~6 should be faster than
+version~5 at the same horizontal position, and the size of the gain measures how
+far version~5 was from issue-limited rather than bandwidth-limited. The price is
+an alignment requirement, which is why the harness insists on sizes that are
+multiples of the tile dimensions.
+
+\section{Version 7: double buffering}
+\label{sec:ch8-v7}
+
+Versions~3 to~6 alternate strictly between a memory phase and an arithmetic
+phase, separated by barriers. During the memory phase the arithmetic units have
+nothing to do, and the latency of the global loads is exposed once per tile.
+Double buffering removes that exposure by software pipelining: while the
+arithmetic for tile $t$ proceeds out of one \smem{} buffer, the global loads for
+tile $t+1$ are already in flight into registers, and are committed to the other
+buffer afterwards.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.9, transform shape]
+  \draw[timeaxis] (0,0) -- (12.4,0) node[anchor=north west] {time};
+
+  % v6 single-buffered
+  \node[lbl, anchor=east] at (-0.15,1.5) {v6};
+  \foreach \i/\x in {0/0.1, 1/3.9, 2/7.7} {
+    \draw[memblk, minimum width=1.5cm, minimum height=0.6cm, anchor=west]
+      (\x,1.5) node {\tiny load $t$=\i};
+    \draw[alublk, minimum width=1.7cm, minimum height=0.6cm, anchor=west]
+      (\x+1.6,1.5) node {\tiny compute \i};
+    \draw[ctrlflow] (\x+1.55,1.15) -- (\x+1.55,1.85);
+  }
+  \node[note, anchor=west] at (11.5,1.5) {$\ldots$};
+  \node[note, anchor=west, text width=5.0cm] at (0.1,2.35)
+    {barrier between every phase; load latency fully exposed};
+
+  % v7 double-buffered
+  \node[lbl, anchor=east] at (-0.15,-1.3) {v7};
+  \foreach \i/\x in {0/0.1, 1/2.5, 2/4.9, 3/7.3, 4/9.7} {
+    \draw[alublk, minimum width=2.3cm, minimum height=0.6cm, anchor=west]
+      (\x,-1.3) node {\tiny compute \i};
+  }
+  \foreach \i/\x in {1/0.4, 2/2.8, 3/5.2, 4/7.6} {
+    \draw[memblk, minimum width=1.9cm, minimum height=0.42cm, anchor=west]
+      (\x,-2.15) node {\tiny load $t$=\i};
+  }
+  \node[note, anchor=west, text width=5.6cm] at (0.1,-0.5)
+    {loads for the next tile overlap the current compute; one barrier per
+     iteration};
+\end{tikzpicture}
+\caption[Software pipelining in version~7]{Software pipelining in version~7. The arithmetic becomes a continuous
+stream and the global-load latency is hidden behind it rather than added to it.
+The cost is a second \smem{} buffer, which doubles the footprint and therefore
+competes with occupancy: latency hiding bought with capacity.}
+\label{fig:ch8-doublebuffer}
+\end{figure}
+
+Correctness needs care but not much of it: with two buffers and one barrier per
+iteration, no thread ever reads the buffer another thread is writing, because at
+the top of each iteration all threads have synchronised, the current buffer is
+full, and the other holds data nobody will read again. The resource consequence
+is visible in \cref{tab:ch8-occupancy}: the \smem{} footprint doubles to
+16\,640~bytes per block, which on this device still permits two blocks per
+multiprocessor, so the occupancy is unchanged and the pipelining is free in
+that currency. On a device with less \smem{} per multiprocessor it would not be.
+
+\section{Version 8: choosing the geometry by measurement}
+\label{sec:ch8-v8}
+
+Everything up to here fixed the tile shape at $128 \times 128 \times 8$ with
+$8 \times 8$ per thread. That choice was defensible but not derived: the
+resource model of \cref{ch:sm} constrains the shape without determining it,
+because it trades three quantities against each other. A larger $B_M$ and $B_N$
+raise arithmetic intensity but increase the \smem{} footprint and the register
+count, both of which reduce occupancy; a larger $B_K$ improves the ratio of
+compute to barrier but increases the footprint again; and a larger $T_M$ and
+$T_N$ improve the register-level reuse of \cref{eq:ch8-smem-ratio} while making
+the tail effect worse for matrices that are not a large multiple of the tile.
+
+Rather than argue, version~8 sweeps four shapes and reports the best. The four
+are chosen to move along different axes from the reference point: halving $B_N$,
+halving both edges, and doubling the reduction depth. All four run the same
+double-buffered kernel, so the comparison isolates geometry.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+\textbf{Shape} & \textbf{$T_M \times T_N$} & \textbf{threads} &
+\textbf{derived $\ai$} & \textbf{\smem{}/block} \\
+\midrule
+$128 \times 128 \times 8$  & $8 \times 8$ & 256 & 31.0 & 16\,640\,B \\
+$128 \times 64 \times 8$   & $8 \times 4$ & 256 & 20.7 & 12\,544\,B \\
+$64 \times 64 \times 8$    & $4 \times 4$ & 256 & 15.5 & 8\,704\,B  \\
+$128 \times 128 \times 16$ & $8 \times 8$ & 256 & 31.0 & 33\,280\,B \\
+\bottomrule
+\end{tabular}
+\caption[The four tile geometries swept by version~8, with intensity derived from \cref{eq:ch8-ai}\,\ldots]{The four tile geometries swept by version~8, with intensity derived
+from \cref{eq:ch8-ai} and the \smem{} footprint computed from the padded
+pitches. Intensity alone would rank the first and last equally and both above
+the others, so if the measurement disagrees with that ranking the cause must be
+a resource effect that the traffic model does not see.}
+\label{tab:ch8-sweep}
+\end{table}
+
+\section{Version 9: changing the unit of work}
+\label{sec:ch8-v9}
+
+Version~9 stops computing the same function. Its multiplicands are rounded to
+binary16 before the product is formed, while accumulation stays in binary32, and
+the unit of work becomes a $16 \times 16 \times 16$ tile issued by a whole warp
+rather than a scalar fused multiply-add issued by a lane. The mechanism, the
+fragment layout and the numerical consequences belong to
+\cref{ch:tensor-cores}; what belongs here is the measurement and one warning.
+
+\begin{lstlisting}[caption={Version 9, the warp-level matrix operation. The
+fragments are distributed across the registers of all 32 lanes; no lane holds a
+complete tile.}, label={lst:ch8-v9}]
+wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fragA;
+wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fragB;
+wmma::load_matrix_sync(fragA, &As[warpId * WMMA_M][0], LDA);
+#pragma unroll
+for (int j = 0; j < kFragsN; ++j) {
+  wmma::load_matrix_sync(fragB, &Bs[0][j * WMMA_N], LDB);
+  wmma::mma_sync(acc[j], fragA, fragB, acc[j]);
+}
+\end{lstlisting}
+
+The warning is that version~9 must not be read as the next rung of the same
+ladder. Its inputs have been rounded, so its result differs from the reference
+by far more than the reordering error that separates versions~1 to~8, and the
+harness verifies it against a deliberately looser tolerance. Its \gflops{}
+figure counts the same $2N^3$ operations, but they are not the same operations.
+The honest comparison is against the matrix-unit roof in
+\cref{fig:ch8-roofline}, not against the single-precision versions, and the plot
+distinguishes the two families by marker for that reason.
+
+\section{Version 10: the vendor library}
+\label{sec:ch8-v10}
+
+The last rung is not ours. A production library is included because it answers
+the question a reader should be asking of any optimisation study, namely how
+much of the achievable performance the study actually reached
+\citep{nvidia_cublas}. It is the fairest available proxy for the practical
+ceiling: it is tuned per architecture, dispatches among many kernels by problem
+shape, and has had far more engineering attention than a term paper can supply.
+A second library call with half-precision inputs is recorded as a diagnostic, to
+give version~9 an equally professional opponent.
+
+Because a library call exposes no kernel handle, the occupancy and register
+columns are necessarily blank for these rows, and the tables say so rather than
+reporting a zero as if it were a measurement.
+
+\section{Results}
+\label{sec:ch8-results}
+
+\input{tables/sgemm-results}
+
+\input{tables/sgemm-diagnostics}
+
+\begin{figure}[htbp]
+\centering
+\input{tables/sgemm-roofline}
+\caption[Measured Roofline]{Measured Roofline. The two solid roofs are microbenchmarked on the
+device rather than quoted, so the ceilings and the points are commensurable.
+Reading the ladder as a path shows the two distinct kinds of move the
+architecture allows: vertical climbs, where the same traffic is used better, and
+rightward jumps, where blocking reduces the traffic per unit of arithmetic.}
+\label{fig:ch8-roofline}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\input{tables/sgemm-speedup}
+\caption[Speedup of each version over the naive baseline at the reference problem size, on a\,\ldots]{Speedup of each version over the naive baseline at the reference
+problem size, on a logarithmic scale. The shape of this chart matters more than
+its endpoint: the two large steps should be coalescing and register blocking,
+because those are the two changes that alter the traffic per unit of
+arithmetic.}
+\label{fig:ch8-speedup}
+\end{figure}
+
+\input{tables/sgemm-allsizes}
+
+\begin{figure}[htbp]
+\centering
+\input{tables/sgemm-scaling}
+\caption[Throughput against problem size for representative versions]{Throughput against problem size for representative versions. A
+version whose curve still rises at the largest size measured has not yet filled
+the machine, which is a statement about the tail effect of \cref{ch:cuda}
+rather than about the optimisation itself.}
+\label{fig:ch8-scaling}
+\end{figure}
+
+\FloatBarrier
+
+\section{Prediction against measurement}
+\label{sec:ch8-gaps}
+
+The value of having predicted before measuring is that the disagreements are
+informative. Four kinds are possible, and each has a specific architectural
+meaning; \cref{tab:ch8-gaps} collects them, and the surrounding discussion
+should be read as a guide to interpreting \cref{fig:ch8-roofline} rather than as
+a claim about what the numbers must be.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}p{0.30\linewidth}p{0.60\linewidth}@{}}
+\toprule
+\textbf{Observation} & \textbf{What it means} \\
+\midrule
+A point sits well below both roofs & Neither ceiling is binding, so the limit
+is something the model omits: barrier waiting, instruction issue, register-file
+bandwidth, or exposed latency that occupancy failed to hide. This is the normal
+state of an unoptimised kernel and the reason the ladder exists. \\
+A point sits above the memory roof implied by its derived intensity & The
+traffic model over-counts, because it assumes no reuse beyond the explicit
+blocking. A real L2 captures some of the re-reads of $\matA$ and $\matB$ across
+blocks, so the true intensity is higher than \cref{eq:ch8-ai} predicts. This is
+evidence about the cache, not a measurement error, and it is the reason the
+model is described as compulsory traffic. \\
+A vertical step produces no gain & The kernel was not bandwidth limited at that
+point, so improving bandwidth utilisation could not help. If this happens at
+version~2 the baseline was limited by something else entirely. \\
+A rightward step produces less than the intensity ratio & Expected above the
+ridge point: once compute bound, further reuse buys nothing directly and the
+remaining gains come from issue efficiency, which is what versions~6 to~8
+address. \\
+\bottomrule
+\end{tabular}
+\caption[How to read a disagreement between the derived Roofline position and the measured throughput]{How to read a disagreement between the derived Roofline position and
+the measured throughput. Each row names a mechanism, so the plot can be used
+diagnostically rather than decoratively.}
+\label{tab:ch8-gaps}
+\end{table}
+
+Three specific comparisons in the results carry most of the argument of this
+paper.
+
+\paragraph{Coalescing versus arithmetic.} Versions~1 and~2 differ in two lines
+and not at all in arithmetic or intensity. Whatever ratio separates them is a
+pure measurement of what the memory system does with a warp's addresses, and it
+is the quantitative form of the claim in \cref{ch:memory} that coalescing is the
+spatial-locality argument restated for 32 lanes.
+
+\paragraph{The occupancy fallacy.} Version~3 runs at full theoretical occupancy
+by \cref{tab:ch8-occupancy}; versions~5 to~8 run at half. If the half-occupancy
+versions are substantially faster, then occupancy is not the objective function,
+and the result of \citet{volkov2008benchmarking} reproduces on hardware three
+generations later than the one they measured.
+
+\paragraph{The cost of a bank conflict.} The padded and unpadded variants of
+version~4 are the same kernel with one word of difference in a declaration. The
+ratio between them is a direct measurement of a 32-way \smem{} conflict, in a
+setting where nothing else varies.
+
+\section{Threats to validity}
+\label{sec:ch8-validity}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}p{0.34\linewidth}p{0.56\linewidth}@{}}
+\toprule
+\textbf{Threat} & \textbf{How it is handled} \\
+\midrule
+Clock policy is not controlled & The device is a consumer-class part in a hosted
+session, so boost behaviour varies. Mitigated by warm-up, by reporting the
+median rather than the minimum, and by recording the spread. Not eliminated. \\
+One device, one session & The absolute numbers do not transfer to other
+hardware. The chapter therefore emphasises ratios between versions measured in
+the same session, which are far more portable than absolute throughputs. \\
+Theoretical, not achieved, occupancy & Reported occupancy comes from the runtime
+occupancy calculator, so it reflects the resource footprint rather than observed
+warp residency. A profiler would be needed for the latter
+\citep{nvidia_nsight_compute}. \\
+Sizes are multiples of the tile & Boundary handling is excluded by construction,
+so the reported throughputs are steady-state figures and would fall for
+awkward shapes. \\
+Version~9 computes a different function & Its multiplicands are rounded, so it
+is verified under a looser tolerance and is compared against the matrix-unit
+roof rather than against the single-precision versions. \\
+Compiler version is part of the experiment & The register counts and the
+instruction schedule are produced by a particular toolkit release, recorded in
+the platform table, and would differ under another. \\
+\bottomrule
+\end{tabular}
+\caption[Threats to the validity of the measurements and what the design does about each]{Threats to the validity of the measurements and what the design does
+about each. The three that are mitigated rather than eliminated are stated as
+such, because a study whose limitations are hidden is worth less than one whose
+limitations are known.}
+\label{tab:ch8-validity}
+\end{table}
+
+\section{What the study shows}
+\label{sec:ch8-conclusion}
+
+\ifnum\sgemmDataAvailable=1
+The measurements above were taken on \sgemmPlatform{}, with both Roofline
+ceilings microbenchmarked in the same session and every version verified
+against the vendor library before its timing was believed. The reference
+problem size for the ladder table is $N = \sgemmRefSize{}$.
+\else
+At the time this version of the document was built, the results tables above
+are placeholders: the harness in \code{experiments/sgemm} is complete and every
+derivation in this chapter is final, but no measured CSV has been committed
+yet. Running \code{make run} on a CUDA device followed by \code{make tables}
+replaces every placeholder with measured data, and nothing else in the chapter
+changes. We prefer a visibly empty table to a plausible invented one.
+\fi
+
+Three conclusions survive whatever the exact numbers turn out to be, because
+they follow from the structure of the experiment rather than from its outcome.
+
+First, the optimisation sequence is predictable from the architecture. Every
+step in \cref{tab:ch8-ladder-map} was chosen because a specific structural fact
+from an earlier chapter implies it should matter, and the direction of each move
+in the Roofline plane was derived before the kernel was run. A reader who
+understands the machine can write the ladder down in advance; that is the
+strongest available evidence that the description in \cref{ch:sm} to
+\cref{ch:cuda} is the right description.
+
+Second, the two large steps are the two that change traffic per unit of
+arithmetic, not the two that require the most code. Coalescing is two lines and
+register blocking is a restructuring, yet both act on the same quantity, and the
+finicky improvements around them --- vectorisation, padding, buffering --- are
+worth less individually than either. This is the practical content of the
+Roofline model: find out which roof is binding, then move perpendicular to it.
+
+Third, the ladder ends where the general-purpose datapath ends. Once the kernel
+is compute bound with its reuse in registers and its loads pipelined, there is
+nothing further to win without changing the operation itself, which is exactly
+the argument that produced the matrix unit of \cref{ch:tensor-cores}. The
+measured study therefore does not merely illustrate the earlier chapters; it
+motivates the next one.
+
+
+

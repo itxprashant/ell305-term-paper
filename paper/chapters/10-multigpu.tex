@@ -1,0 +1,1080 @@
+% ---------------------------------------------------------------------------
+% Chapter 10 -- Multi-GPU, NVLink, and scaling out        budget: 12 pages
+% ---------------------------------------------------------------------------
+\chapter{Multi-GPU, NVLink, and Scaling Out}
+\label{ch:multigpu}
+
+\textbookmap{Primary: \bca{12.6}, \bca{12.6.1}, \bca{12.6.2}, \bca{12.6.3}
+(interconnection networks, topologies, bisection bandwidth and diameter).
+Secondary: \bca{12.2.2}, \bca{12.2.3} (the shared-address-space programming
+model and the limits of speedup), \bca{13.7.1} (the peripheral bus).}
+
+Every chapter so far has described a contract inside one piece of silicon. The
+\simt{} bargain of \cref{ch:simt-vs-simd} is enforced by a warp scheduler that
+can see all of its lanes at once; the coalescing rules of \cref{ch:memory}
+assume one memory controller arbitrating one address space; the barriers of
+\cref{ch:cuda} are cheap because the threads they synchronise are resident on
+the same \sm{}. None of that survives being cut in half and posted to another
+package.
+
+This chapter argues that scaling beyond the die requires a \emph{second}
+contract, one about communication, and that the interesting engineering is the
+attempt to make the second contract resemble the first closely enough that the
+programmer need not learn a new model. We state where one die stops being
+enough, derive the efficiency ceiling that a slow link imposes, teach the
+interconnection-network vocabulary of \bca{12.6.2} and \bca{12.6.3} properly
+enough to place a real machine in it, derive the cost of the collective
+operation that dominates distributed training, and close with the places where
+the illusion of one large machine visibly fails.
+
+\begin{keypoint}{The claim of this chapter}
+Within a die, the hardware hides a wide datapath behind a scalar thread
+abstraction. Across dies, the hardware hides a network behind a load/store
+abstraction. Both are bargains of the same shape: a convenient model is
+offered, and a performance guarantee is withdrawn. The first is paid for in
+divergence, the second in communication volume.
+\end{keypoint}
+
+\section{Why one die stops being enough}
+\label{sec:ch10-reticle}
+
+Two independent bounds force the issue, and they are worth separating because
+they have different remedies.
+
+The first is manufacturing. A photolithographic stepper images a fixed
+rectangle of the mask, the \emph{reticle field}, onto the wafer, and a single
+monolithic die cannot exceed that rectangle. Once a design is drawn at the
+reticle limit, more transistors can only come from a finer process, not from a
+larger die; the area axis is closed. The industry response is visible in the
+device generations this paper has used as anchors: larger packages, high-
+bandwidth memory stacks placed beside the logic die rather than on the board,
+and eventually multiple logic dies co-packaged and connected by a
+short-reach on-package link \citep{dally2021gpuevolution,choquette2023hopper}.
+\Cref{fig:ch10-reticle} draws the progression. Note what it costs
+architecturally: the moment there are two dies, there are two memory
+controllers and a link between them, and the uniform-access assumption that
+made \cref{ch:memory} tractable is gone even inside one package.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+
+% --- panel 1: monolithic die at the reticle limit
+\node[hdr] at (2.0,3.45) {Monolithic die};
+\draw[draw=simtgray, dashed] (0.35,0.2) rectangle (3.65,2.75);
+\node[note, anchor=south] at (2.0,2.82) {reticle field (hard bound)};
+\node[alublk, minimum width=28mm, minimum height=20mm] at (2.0,1.48)
+  {logic\\(SMs)};
+
+% --- panel 2: logic die plus HBM stacks on an interposer
+\node[hdr] at (7.0,3.45) {Logic die {+} HBM};
+\draw[draw=simtgray, dashed] (4.9,0.2) rectangle (9.1,2.75);
+\node[note, anchor=south] at (7.0,2.82) {package substrate};
+\node[alublk, minimum width=18mm, minimum height=18mm] at (7.0,1.48)
+  {logic};
+\node[memblk, minimum width=7mm, minimum height=18mm] at (5.55,1.48) {H\\B\\M};
+\node[memblk, minimum width=7mm, minimum height=18mm] at (8.45,1.48) {H\\B\\M};
+\draw[dataflow, <->] (5.9,1.48) -- (6.3,1.48);
+\draw[dataflow, <->] (7.7,1.48) -- (8.1,1.48);
+
+% --- panel 3: two logic dies co-packaged
+\node[hdr] at (12.0,3.45) {Multi-die package};
+\draw[draw=simtgray, dashed] (9.9,0.2) rectangle (14.1,2.75);
+\node[note, anchor=south] at (12.0,2.82) {package substrate};
+\node[alublk, minimum width=14mm, minimum height=18mm] at (10.9,1.48)
+  {logic\\die 0};
+\node[alublk, minimum width=14mm, minimum height=18mm] at (13.1,1.48)
+  {logic\\die 1};
+\node[netblk, minimum width=5mm, minimum height=14mm] at (12.0,1.48) {l\\i\\n\\k};
+\draw[flow, draw=simtteal, <->] (11.6,1.48) -- (11.85,1.48);
+\draw[flow, draw=simtteal, <->] (12.15,1.48) -- (12.4,1.48);
+\node[note, align=center] at (12.0,0.55) {two memory controllers,\\one address space};
+
+\end{tikzpicture}
+\caption[The reticle field is a hard manufacturing bound on the area of a single die, so growth past\,\ldots]{The reticle field is a hard manufacturing bound on the area of a
+single die, so growth past it must come from the package rather than from the
+die: first by placing memory stacks beside the logic, then by co-packaging
+multiple logic dies. The reader should conclude that non-uniform memory access
+enters the machine at the package level, before any network is involved.}
+\label{fig:ch10-reticle}
+\end{figure}
+
+The second bound is capacity, and it is indifferent to how fast the device is.
+If the working set of a computation --- for a neural network, its parameters,
+their gradients and the optimiser state that accompanies them --- exceeds the
+memory attached to one device, then the computation must be partitioned across
+devices no matter what its arithmetic intensity is. This is a qualitative
+change from the situation of \cref{ch:sgemm}, where a problem too large for
+\smem{} was simply tiled and streamed from a global memory that was assumed to
+hold everything. Here there is no larger tier to stream from at acceptable
+cost, so partitioning is not an optimisation but a precondition.
+
+\section{The peripheral bus, and why it is not enough}
+\label{sec:ch10-pcie}
+
+The default attachment for an accelerator is the host's peripheral bus,
+described in \bca{13.7.1}: a packet-switched serial interconnect of some
+number of lanes, with the device as an endpoint and the host bridge as the
+root. It is general, it is cheap, and every device in the machine already
+speaks it. It is also, relative to the memory soldered next to the accelerator
+die, roughly an order of magnitude slower, and measurements of realised
+host-to-device and device-to-device rates confirm that the gap in practice is
+at least as large as the gap in specification \citep{li2020nvlink}.
+
+The consequence is best derived symbolically before any number is quoted.
+Consider one phase of a computation that performs $F$ floating-point
+operations and must exchange $V$ bytes with another device. Let $\peakflops$
+be the device's arithmetic rate and $\beta_{\ell}$ the achievable link
+bandwidth. Define the phase's \emph{communication-to-computation ratio}
+\begin{equation}
+\rho \;=\; \frac{V}{F} \qquad \text{bytes exchanged per FLOP executed.}
+\label{eq:ch10-rho}
+\end{equation}
+Computation takes $t_{c} = F/\peakflops$ and communication takes
+$t_{m} = V/\beta_{\ell}$. If the two cannot be overlapped, the fraction of
+wall-clock time doing useful arithmetic is
+\begin{equation}
+E \;=\; \frac{t_{c}}{t_{c}+t_{m}}
+      \;=\; \frac{1}{1 + \rho\,\dfrac{\peakflops}{\beta_{\ell}}} .
+\label{eq:ch10-eff-serial}
+\end{equation}
+If they are perfectly overlapped, communication is free until it becomes the
+longer of the two, so $E = \min\!\left(1,\ \beta_{\ell}/(\rho\peakflops)\right)$.
+Either form is governed by the same critical ratio
+\begin{equation}
+\rho^{\star} \;=\; \frac{\beta_{\ell}}{\peakflops},
+\qquad\text{equivalently}\qquad
+\frac{1}{\rho^{\star}} \;=\; \frac{\peakflops}{\beta_{\ell}}
+\ \ \text{FLOP per byte communicated.}
+\label{eq:ch10-critical}
+\end{equation}
+This is the Roofline construction of \cref{ch:sgemm} with the memory system
+replaced by the link: $1/\rho^{\star}$ is a ridge point measured against the
+interconnect, and a phase whose arithmetic per communicated byte falls below
+it is link-bound exactly as a kernel below the memory ridge is bandwidth-bound
+\citep{williams2009roofline}.
+
+Now instantiate it with stated assumptions rather than measurements, since we
+have no multi-GPU system. Assume $\peakflops = 15$~\tflops{} and a
+host-attached link delivering $\beta_{\ell} = 25$~\gbs{} in one direction. Then
+$1/\rho^{\star} = 15\times 10^{12} / 25\times 10^{9} = 600$, so a phase must
+perform six hundred floating-point operations per byte it sends before the
+link stops being the binding constraint. Replace the peripheral bus with a
+dedicated fabric delivering $\beta_{\ell} = 450$~\gbs{} per direction and the
+requirement falls to $15\times 10^{12}/450\times 10^{9} \approx 33$ FLOP per
+byte, an eighteen-fold relaxation of the condition a phase must satisfy to
+scale. \Cref{tab:ch10-critical} tabulates the derivation across four assumed
+link rates, and \cref{fig:ch10-linkbw} places the values that vendors actually
+quote beside the local memory bandwidth of the same devices.
+
+\begin{table}[tbp]
+\centering
+\caption[Derived from \cref{eq:ch10-critical} under the stated assumption $\peakflops = 15$~\tflops{}: the arithmetic a phase must perform per communicated byte before the link ceases to bind, and the resulting efficiency of a phase at a fixed $\rho = 0.01$ bytes/FLOP under \cref{eq:ch10-eff-serial}]{Derived from \cref{eq:ch10-critical} under the stated assumption
+$\peakflops = 15$~\tflops{}: the arithmetic a phase must perform per
+communicated byte before the link ceases to bind, and the resulting efficiency
+of a phase at a fixed $\rho = 0.01$ bytes/FLOP under
+\cref{eq:ch10-eff-serial}. The reader should conclude that the link rate does
+not change what a phase computes, it changes which phases are worth
+distributing at all.}
+\label{tab:ch10-critical}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Assumed link, one direction & $\beta_{\ell}$ (\gbs{}) &
+$1/\rho^{\star}$ (\flopbyte{}) & $E$ at $\rho = 0.01$ \\
+\midrule
+Peripheral bus, narrow      &   8 & 1875 & 0.05 \\
+Peripheral bus, wide        &  25 &  600 & 0.14 \\
+Dedicated fabric, one link  &  50 &  300 & 0.25 \\
+Dedicated fabric, aggregate & 450 &   33 & 0.75 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtbar,
+  width=0.86\linewidth, height=6.0cm,
+  bar width=9pt,
+  ylabel={Bandwidth (\gbs{})},
+  symbolic x coords={P100, V100, A100, H100},
+  xtick=data,
+  ymin=0, ymax=3800,
+  legend pos=north west,
+]
+\addplot[draw=simtteal, fill=simtteal!45]
+  coordinates {(P100,160) (V100,300) (A100,600) (H100,900)};
+\addlegendentry{Aggregate link bandwidth, bidirectional}
+\addplot[draw=simtblue, fill=simtblue!30]
+  coordinates {(P100,720) (V100,900) (A100,1555) (H100,3350)};
+\addlegendentry{Local memory bandwidth (HBM)}
+\draw[draw=simtred, dashed, thick]
+  (axis cs:P100,32) -- (axis cs:H100,32);
+\node[note, anchor=north, text=simtred] at (axis cs:V100,760)
+  {peripheral bus, sixteen lanes: 32\,\gbs{}};
+\draw[draw=simtred, semithick] (axis cs:V100,700) -- (axis cs:V100,45);
+\end{axis}
+\end{tikzpicture}
+\caption[Values quoted by the vendor for four device generations; these are specification figures\,\ldots]{Values quoted by the vendor for four device generations
+\citep{foley2017nvlink,nvidia_volta_whitepaper,nvidia_ampere_whitepaper,%
+nvidia_hopper_whitepaper,choquette2021a100,choquette2023hopper}; these are
+specification figures, not measurements of ours. The reader should conclude
+that a dedicated fabric closes most but not all of the gap to local memory,
+while the peripheral bus stays an order of magnitude below both and does not
+improve at the same rate.}
+\label{fig:ch10-linkbw}
+\end{figure}
+
+\section{A dedicated fabric, and what it buys semantically}
+\label{sec:ch10-nvlink}
+
+NVLink is a point-to-point link between two devices, or between a device and a
+suitably equipped host, with several links per device aggregated into one
+logical channel and successive generations raising the per-link rate and the
+link count \citep{foley2017nvlink}. Adding a crossbar switch converts a set of
+point-to-point links into a fully connected domain, so that every device in
+the node reaches every other at full link bandwidth rather than only its
+immediate neighbours \citep{li2020nvlink}. \Cref{fig:ch10-fabric} contrasts
+the two attachments.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[node distance=6mm]
+
+% --- host-attached tree
+\node[hdr] at (2.6,3.4) {Host-attached bus};
+\node[ctrlblk, minimum width=16mm] (cpu) at (2.6,2.7) {host};
+\node[netblk, minimum width=26mm] (rc) at (2.6,1.85) {root complex / switch};
+\node[alublk, minimum width=11mm] (g0) at (0.6,0.75) {GPU\,0};
+\node[alublk, minimum width=11mm] (g1) at (1.95,0.75) {GPU\,1};
+\node[alublk, minimum width=11mm] (g2) at (3.3,0.75) {GPU\,2};
+\node[alublk, minimum width=11mm] (g3) at (4.65,0.75) {GPU\,3};
+\draw[flow, draw=simtgray, <->] (cpu) -- (rc);
+\foreach \g in {g0,g1,g2,g3}{\draw[flow, draw=simtgray, <->] (rc) -- (\g);}
+\node[note, align=center] at (2.6,0.0)
+  {every pair shares the root;\\bisection is one bus};
+
+% --- switched fabric
+\node[hdr] at (11.2,3.4) {Switched fabric};
+\node[ctrlblk, minimum width=16mm] (cpu2) at (11.2,2.7) {host};
+\node[netblk, minimum width=26mm] (sw) at (11.2,1.85) {crossbar switch};
+\node[alublk, minimum width=11mm] (h0) at (9.2,0.75) {GPU\,0};
+\node[alublk, minimum width=11mm] (h1) at (10.55,0.75) {GPU\,1};
+\node[alublk, minimum width=11mm] (h2) at (11.9,0.75) {GPU\,2};
+\node[alublk, minimum width=11mm] (h3) at (13.25,0.75) {GPU\,3};
+\draw[flow, draw=simtgray, dashed, <->] (cpu2) -- (sw);
+\foreach \h in {h0,h1,h2,h3}{\draw[flow, draw=simtteal, line width=1.1pt, <->] (sw) -- (\h);}
+\node[note, align=center] at (11.2,0.0)
+  {every pair at full link rate;\\host is off the critical path};
+
+\end{tikzpicture}
+\caption[On a host-attached bus every device-to-device transfer contends for the root complex, so\,\ldots]{On a host-attached bus every device-to-device transfer contends for
+the root complex, so the fabric's bisection is one shared bus; a crossbar
+switch gives every pair a private full-rate path and removes the host from the
+data plane. The reader should conclude that the switch changes the topology
+class, not merely the link speed.}
+\label{fig:ch10-fabric}
+\end{figure}
+
+\Cref{tab:ch10-generations} records what the vendor documents state for four
+generations. Two things in that table are worth separating. The per-link rate
+rises modestly across generations; the aggregate rate rises much faster,
+because the link \emph{count} per device rises as well. The fabric therefore
+scales the way a wide datapath scales, by replication rather than by making
+one path faster, which is the same answer this paper found inside the \sm{}
+in \cref{ch:sm}.
+
+\begin{table}[tbp]
+\centering
+\small
+\caption[Link generations, per-link rate and per-device link count as stated in the cited vendor and\,\ldots]{Link generations, per-link rate and per-device link count as stated
+in the cited vendor and architecture documents; every entry is a quoted
+specification figure, not a measurement of ours, and realised rates are lower
+\citep{li2020nvlink}. The reader should conclude that aggregate bandwidth grew
+chiefly by adding links rather than by speeding one up, so the fabric scaled
+by replication just as the datapath did.}
+\label{tab:ch10-generations}
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+Device & Fabric generation & Links per device
+       & Aggregate (\gbs{}) & Source \\
+\midrule
+P100 & First   &  4 & 160 & \citep{foley2017nvlink} \\
+V100 & Second  &  6 & 300 & \citep{nvidia_volta_whitepaper,choquette2018volta} \\
+A100 & Third   & 12 & 600 & \citep{choquette2021a100,nvidia_ampere_whitepaper} \\
+H100 & Fourth  & 18 & 900 & \citep{choquette2023hopper,nvidia_hopper_whitepaper} \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+The quantitative gain is the one already tabulated. The semantic gain is
+larger and is easy to miss. Because the fabric is coherent with respect to the
+load/store interface rather than being a message-passing device, an ordinary
+load or store issued by a thread can name an address that resides in another
+device's memory, and the fabric fetches it
+\citep{foley2017nvlink,nvidia_cuda_guide}. The shared-address-space
+programming model of \bca{12.2.2}, which \cref{ch:cuda} presented as a
+property of one device, therefore extends across devices instead of being
+replaced by an explicit send/receive discipline. A pointer remains a pointer.
+
+This is precisely the shape of the \simt{} bargain repeated one level up. The
+programmer keeps a familiar abstraction --- there, a scalar thread; here, a
+flat address space --- and gives up the guarantee that using it naively will
+perform. Dereferencing a remote pointer inside an inner loop is legal, and it
+is catastrophic, in the same way and for the same reason that a divergent
+branch inside an inner loop is legal and catastrophic
+(\cref{ch:divergence}).
+
+\section{Interconnection networks, properly}
+\label{sec:ch10-topologies}
+
+To say anything precise about a fabric one needs the two figures of merit of
+\bca{12.6.2}, and they must be defined before they are used.
+
+\emph{Network diameter} is the maximum, over all ordered pairs of nodes, of
+the number of links on a shortest path between them. It bounds the worst-case
+latency of a single message in link traversals and is therefore the quantity
+that matters for small, latency-sensitive transfers.
+
+\emph{Bisection bandwidth} is the minimum aggregate bandwidth crossing any cut
+that divides the network into two halves with equal numbers of nodes. It
+bounds the throughput of any communication pattern in which, in the worst
+case, half the machine must talk to the other half, and it is therefore the
+quantity that matters for collectives. We report it in units of one link
+bandwidth $B$, so a bisection of $2B$ means two links cross the minimal cut.
+
+We now derive both for the topologies of \bca{12.6.3} on $n$ nodes.
+
+\paragraph{Ring.} Number the nodes $0,\dots,n-1$ around a cycle. The shortest
+path from $i$ to $j$ goes either clockwise or anticlockwise, whichever is
+shorter, so its length is $\min(|i-j|,\, n-|i-j|)$. This is maximised when the
+two nodes are diametrically opposite, giving
+\begin{equation}
+D_{\text{ring}} \;=\; \left\lfloor n/2 \right\rfloor .
+\label{eq:ch10-ring-diam}
+\end{equation}
+Cutting a cycle into two contiguous arcs of $n/2$ nodes severs exactly two
+links, and no cut into equal halves severs fewer, so the bisection is $2B$.
+The ring is cheap --- two links per node, independent of $n$ --- and its
+bisection does not grow at all, which is the defect that
+\cref{sec:ch10-collectives} will have to work around.
+
+\paragraph{Two-dimensional mesh.} Arrange $n$ nodes in a $\sqrt{n} \times
+\sqrt{n}$ grid with links between orthogonal neighbours. A shortest path from
+$(x_1,y_1)$ to $(x_2,y_2)$ costs $|x_1-x_2| + |y_1-y_2|$ hops, maximised
+between opposite corners, so
+\begin{equation}
+D_{\text{mesh}} \;=\; 2\left(\sqrt{n}-1\right).
+\label{eq:ch10-mesh-diam}
+\end{equation}
+A cut placed between two adjacent columns severs one link in each of the
+$\sqrt{n}$ rows, giving a bisection of $\sqrt{n}\,B$; no equal cut is cheaper,
+because any bisecting cut must separate at least $\sqrt{n}$ neighbouring
+pairs. Closing each row and column into a cycle produces the torus, which
+halves the worst-case distance to $2\lfloor\sqrt{n}/2\rfloor$ and doubles the
+bisection to $2\sqrt{n}\,B$ at the cost of $n$ additional wrap-around links.
+
+\paragraph{Hypercube.} Let $n = 2^{d}$ and label each node with a distinct
+$d$-bit address, joining two nodes when their addresses differ in exactly one
+bit. Routing from source to destination by correcting the differing bits one
+at a time takes exactly the Hamming distance between the labels in hops, and
+the largest Hamming distance between $d$-bit words is $d$, so
+\begin{equation}
+D_{\text{cube}} \;=\; d \;=\; \log_{2} n .
+\label{eq:ch10-cube-diam}
+\end{equation}
+For the bisection, cut on any single bit of the address, say the most
+significant. Each of the $n$ nodes has exactly one edge that flips that bit,
+and each such edge crosses the cut, so the number of severed links is $n/2$
+and the bisection is $(n/2)B$: it grows linearly in machine size. The price is
+the node degree $\log_{2} n$, which is not constant, so a hypercube cannot be
+built from a fixed-radix part. \Cref{fig:ch10-nets} draws all three.
+
+\paragraph{Indirect networks.} The bus, ring, mesh, torus and hypercube are
+\emph{direct} networks: every node is both an endpoint and a router, and the
+node degree is part of the node's cost. \Bca{12.6.1} distinguishes these from
+\emph{indirect} networks, in which endpoints attach to dedicated switching
+elements and all routing happens inside the fabric. The fat tree of
+\bca{12.6.3} is the canonical example: a tree whose link capacity doubles at
+each level towards the root, so that the aggregate bandwidth crossing any
+level is constant and the bisection remains $(n/2)B$ even though every
+endpoint has degree one. \Cref{fig:ch10-fattree} draws the construction, and
+it is worth studying because the switched node discussed below is a degenerate
+fat tree with exactly one switching level.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+
+\node[netblk, minimum width=14mm, minimum height=5mm] (root) at (5.6,3.3)
+  {root};
+\foreach \i in {0,1}{
+  \node[netblk, minimum width=12mm, minimum height=5mm]
+    (l2-\i) at ({2.8+5.6*\i},2.2) {switch};
+  \draw[draw=simtteal, line width=2.4pt] (l2-\i) -- (root);
+}
+\foreach \i in {0,...,3}{
+  \node[netblk, minimum width=10mm, minimum height=5mm]
+    (l1-\i) at ({1.4+2.8*\i},1.1) {switch};
+}
+\foreach \i/\p in {0/0, 1/0, 2/1, 3/1}{
+  \draw[draw=simtteal, line width=1.5pt] (l1-\i) -- (l2-\p);
+}
+\foreach \i in {0,...,7}{
+  \node[alublk, minimum width=9mm, minimum height=5mm]
+    (leaf-\i) at ({0.7+1.4*\i},0.0) {$n_\i$};
+}
+\foreach \i/\p in {0/0, 1/0, 2/1, 3/1, 4/2, 5/2, 6/3, 7/3}{
+  \draw[draw=simtteal, line width=0.7pt] (leaf-\i) -- (l1-\p);
+}
+\draw[draw=simtred, dashed, thick] (5.6,3.8) -- (5.6,-0.5);
+\node[note, anchor=north, text width=110mm] at (5.6,-0.62)
+  {the cut crosses four endpoints' worth of capacity at every level, so the
+   bisection is $(n/2)B$ independent of depth};
+\node[note, anchor=west] at (11.15,3.3) {capacity $\times 4$};
+\node[note, anchor=west] at (11.15,2.2) {capacity $\times 2$};
+\node[note, anchor=west] at (11.15,1.1) {capacity $\times 1$};
+\node[note, anchor=west] at (11.15,0.0) {endpoints, degree 1};
+
+\end{tikzpicture}
+\caption[In a fat tree the link capacity doubles at each level towards the root, so the bandwidth\,\ldots]{In a fat tree the link capacity doubles at each level towards the
+root, so the bandwidth available across any horizontal cut is the same at
+every level and the bisection stays at $(n/2)B$. The reader should conclude
+that an indirect network buys hypercube-class bisection while keeping every
+endpoint at degree one, which is what makes it buildable from fixed-radix
+switches.}
+\label{fig:ch10-fattree}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+
+% ---- ring
+\node[hdr] at (2.0,3.35) {Ring, $n=8$};
+\foreach \i in {0,...,7}{
+  \node[netblk, minimum width=6mm, minimum height=5mm]
+    (r\i) at ({2.0+1.25*cos(\i*45+22.5)},{1.6+1.25*sin(\i*45+22.5)}) {\i};
+}
+\foreach \i/\j in {0/1,1/2,2/3,3/4,4/5,5/6,6/7,7/0}{
+  \draw[draw=simtteal, semithick] (r\i) -- (r\j);
+}
+\draw[draw=simtred, dashed, thick] (2.0,3.05) -- (2.0,0.15);
+\node[note] at (2.0,-0.15) {cut severs 2 links};
+
+% ---- mesh
+\node[hdr] at (7.4,3.35) {Mesh, $n=16$};
+\foreach \x in {0,...,3}{
+  \foreach \y in {0,...,3}{
+    \node[netblk, minimum width=5mm, minimum height=5mm]
+      (m\x-\y) at ({6.0+0.92*\x},{0.55+0.92*\y}) {};
+  }
+}
+\foreach \x [evaluate=\x as \xn using int(\x+1)] in {0,...,2}{
+  \foreach \y in {0,...,3}{
+    \draw[draw=simtteal, semithick] (m\x-\y) -- (m\xn-\y);
+  }
+}
+\foreach \x in {0,...,3}{
+  \foreach \y [evaluate=\y as \yn using int(\y+1)] in {0,...,2}{
+    \draw[draw=simtteal, semithick] (m\x-\y) -- (m\x-\yn);
+  }
+}
+\draw[draw=simtred, dashed, thick] (7.38,0.15) -- (7.38,3.05);
+\node[note] at (7.4,-0.15) {cut severs $\sqrt{n}=4$ links};
+
+% ---- hypercube
+\node[hdr] at (12.4,3.35) {Hypercube, $n=8$};
+\foreach \x/\y/\nm in {0/0/c000, 1.7/0/c100, 0/1.7/c010, 1.7/1.7/c110}{
+  \node[netblk, minimum width=5mm, minimum height=5mm]
+    (\nm) at ({11.1+\x},{0.5+\y}) {};
+}
+\foreach \x/\y/\nm in {0/0/c001, 1.7/0/c101, 0/1.7/c011, 1.7/1.7/c111}{
+  \node[netblk, minimum width=5mm, minimum height=5mm]
+    (\nm) at ({11.75+\x},{1.15+\y}) {};
+}
+\foreach \a/\b in {c000/c100, c010/c110, c000/c010, c100/c110,
+                   c001/c101, c011/c111, c001/c011, c101/c111,
+                   c000/c001, c100/c101, c010/c011, c110/c111}{
+  \draw[draw=simtteal, semithick] (\a) -- (\b);
+}
+\node[note, align=center] at (12.4,-0.15)
+  {degree $\log_2 n = 3$;\\cut on one bit severs $n/2 = 4$ links};
+
+\end{tikzpicture}
+\caption[The three topologies whose derivations are given in the text, with the minimal bisecting\,\ldots]{The three topologies whose derivations are given in the text, with
+the minimal bisecting cut drawn in red where it is a single straight line. The
+reader should conclude that bisection bandwidth and node degree rise together:
+the ring is cheap and does not scale, the hypercube scales and cannot be built
+from a fixed-radix component, and the mesh sits between them.}
+\label{fig:ch10-nets}
+\end{figure}
+
+\Cref{tab:ch10-topologies} collects these results together with the remaining
+topologies of \bca{12.6.3}. The last row is the machine that actually exists:
+a node of eight devices behind a crossbar switch, drawn in
+\cref{fig:ch10-eightgpu}.
+
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{31mm}
+                    >{\raggedright\arraybackslash}p{24mm}
+                    >{\raggedright\arraybackslash}p{21mm}rr@{}}
+\caption[Diameter and bisection bandwidth derived for $n$ nodes, with each link of bandwidth $B$\,\ldots]{Diameter and bisection bandwidth derived for $n$ nodes, with each
+link of bandwidth $B$; the two right-hand columns instantiate the formulae at
+$n=64$. The reader should conclude that no topology optimises both cost and
+bisection, and that a switched eight-device node buys crossbar behaviour by
+paying for a central switch rather than by paying for node degree.}
+\label{tab:ch10-topologies}\\
+\toprule
+Topology & Diameter $D$ & Bisection & $D$ at $n{=}64$ & Bisection at $n{=}64$ \\
+\midrule
+\endfirsthead
+\toprule
+Topology & Diameter $D$ & Bisection & $D$ at $n{=}64$ & Bisection at $n{=}64$ \\
+\midrule
+\endhead
+Bus                    & $1$                    & $B$                 & 1  & $1B$    \\
+Ring                   & $\lfloor n/2 \rfloor$  & $2B$                & 32 & $2B$    \\
+2-D mesh               & $2(\sqrt{n}-1)$        & $\sqrt{n}\,B$       & 14 & $8B$    \\
+2-D torus              & $2\lfloor\sqrt{n}/2\rfloor$ & $2\sqrt{n}\,B$ & 8  & $16B$   \\
+Hypercube              & $\log_{2} n$           & $(n/2)B$            & 6  & $32B$   \\
+Fat tree, radix $k$    & $2\log_{k} n$          & $(n/2)B$            & 4  & $32B$   \\
+Fully connected        & $1$                    & $(n^{2}/4)B$        & 1  & $1024B$ \\
+\midrule
+Switched 8-device node & $1$ switch hop         & $(n/2)B = 4B$       & --- & ---    \\
+\bottomrule
+\end{longtable}
+\normalsize
+
+The switched node approximates the fully connected crossbar rather than any of
+the direct topologies. Its diameter is one switch traversal for every pair, as
+in a fully connected network, and cutting it into two groups of four severs
+four devices' worth of link bandwidth, so its bisection is $(n/2)B$ with
+$n=8$. What distinguishes it from a true crossbar of point-to-point wires is
+where the cost sits: a fully connected direct network needs degree $n-1$ at
+every node, whereas the switched node needs degree equal to the per-device
+link count and puts the quadratic cost inside one component
+\citep{li2020nvlink}. That is the classical indirect-network argument of
+\bca{12.6.1}, and it is why the eight-device node is the granule at which
+these machines are sold.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+\node[netblk, minimum width=34mm, minimum height=9mm] (sw) at (0,0)
+  {crossbar switch fabric};
+\foreach \i in {0,...,3}{
+  \node[alublk, minimum width=12mm] (u\i) at ({-2.85+1.9*\i},2.0) {GPU\,\i};
+  \draw[flow, draw=simtteal, line width=1.0pt, <->] (u\i) -- (u\i |- sw.north);
+}
+\foreach \i [evaluate=\i as \lab using int(\i+4)] in {0,...,3}{
+  \node[alublk, minimum width=12mm] (d\i) at ({-2.85+1.9*\i},-2.0) {GPU\,\lab};
+  \draw[flow, draw=simtteal, line width=1.0pt, <->] (d\i) -- (d\i |- sw.south);
+}
+\draw[draw=simtred, dashed, thick] (0,2.95) -- (0,-2.95);
+\node[note, anchor=west, text width=32mm, align=left] at (4.0,1.0)
+  {any pair reaches any other in one switch hop, at full link rate};
+\node[note, anchor=west, text width=32mm, align=left] at (4.0,-1.0)
+  {the cut into $4{+}4$ crosses four devices' links, so the bisection is
+   $(n/2)B$};
+\end{tikzpicture}
+\caption[An eight-device node in which every device attaches to a crossbar switch has unit diameter\,\ldots]{An eight-device node in which every device attaches to a crossbar
+switch has unit diameter and bisection $(n/2)B$, the same figures of merit as
+a fully connected network, but concentrates the quadratic cost in the switch
+instead of in node degree. The reader should conclude that the shape a
+programmer should assume inside one node is ``all-to-all at full rate'', and
+between nodes is not.}
+\label{fig:ch10-eightgpu}
+\end{figure}
+
+\section{Collectives and their cost}
+\label{sec:ch10-collectives}
+
+Data-parallel training is dominated by one collective: every device holds a
+private copy of a buffer of $S$ bytes, and all $p$ devices must end holding
+the elementwise sum of all copies. This is the all-reduce. We cost it under
+the standard model in which moving $b$ bytes over a link of bandwidth $B$
+costs $L + b/B$, with $L$ a fixed per-message latency, and we count only the
+critical path.
+
+\paragraph{Gather to one.} A root receives the whole buffer from each of the
+other $p-1$ devices, sums them, and broadcasts the result back. The root's
+link carries $(p-1)S$ bytes in each direction, so
+\begin{equation}
+T_{\text{root}} \;=\; 2(p-1)\left(L + \frac{S}{B}\right).
+\label{eq:ch10-root}
+\end{equation}
+Both terms grow linearly in $p$. This is the implementation one writes first
+and abandons immediately.
+
+\paragraph{Binary tree.} Reduce up a binary tree and broadcast down it. Each
+of the $\lceil \log_{2} p \rceil$ levels moves the full buffer once, in each
+phase, so
+\begin{equation}
+T_{\text{tree}} \;=\; 2\lceil \log_{2} p \rceil\left(L + \frac{S}{B}\right).
+\label{eq:ch10-tree}
+\end{equation}
+The latency term is now logarithmic, which is the right behaviour for small
+buffers, but the bandwidth term still grows with $p$, which is the wrong
+behaviour for large ones.
+
+\paragraph{Ring.} Arrange the devices in a logical ring and split the buffer
+into $p$ chunks of $S/p$ bytes. In the reduce-scatter phase, device $i$ sends
+one chunk to device $i+1$ and receives one from device $i-1$, adding what it
+receives into its own copy; after $p-1$ such steps each device holds the fully
+reduced value of exactly one chunk. The all-gather phase repeats the rotation
+for another $p-1$ steps, this time overwriting rather than adding, until every
+device holds every reduced chunk. Each step moves $S/p$ bytes, and there are
+$2(p-1)$ steps, so
+\begin{equation}
+T_{\text{ring}} \;=\; 2(p-1)\left(L + \frac{S}{pB}\right)
+              \;=\; \underbrace{2(p-1)L}_{\text{latency}}
+                  + \underbrace{\frac{2(p-1)}{p}\cdot\frac{S}{B}}_{\text{bandwidth}} .
+\label{eq:ch10-ring-cost}
+\end{equation}
+The bandwidth term is bounded above by $2S/B$ for every $p$, and the total
+bytes each device sends is $2(p-1)S/p \to 2S$ as $p$ grows: asymptotically
+twice the buffer, \emph{independent of the device count}. That independence is
+the whole reason the algorithm is used, and it is bought by accepting a
+latency term that grows linearly in $p$. \Cref{fig:ch10-ringallreduce} traces
+the chunk movement for $p=4$; \cref{tab:ch10-collectives} compares the three.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.94, transform shape]
+
+\foreach \panel/\xoff/\ttl in {0/0/{Start: 4 private copies},
+                               1/5.4/{After reduce-scatter ($p{-}1$ steps)},
+                               2/10.8/{After all-gather ($p{-}1$ steps)}}{
+  \node[hdr, align=center, text width=42mm] at ({\xoff+1.55},3.15) {\ttl};
+  \foreach \d in {0,...,3}{
+    \node[lbl, anchor=east] at ({\xoff-0.15},{2.3-0.62*\d}) {$d_\d$};
+  }
+  \foreach \c in {0,...,3}{
+    \node[note] at ({\xoff+0.35+0.72*\c},2.78) {$c_\c$};
+  }
+}
+
+% panel 0: all cells partial
+\foreach \d in {0,...,3}{
+  \foreach \c in {0,...,3}{
+    \node[cell, minimum size=5.6mm] at ({0.35+0.72*\c},{2.3-0.62*\d}) {};
+  }
+}
+
+% panel 1: diagonal reduced
+\foreach \d in {0,...,3}{
+  \foreach \c in {0,...,3}{
+    \ifnum\d=\c
+      \node[activecell, minimum size=5.6mm] at ({5.75+0.72*\c},{2.3-0.62*\d}) {$\Sigma$};
+    \else
+      \node[inactivecell, minimum size=5.6mm] at ({5.75+0.72*\c},{2.3-0.62*\d}) {};
+    \fi
+  }
+}
+
+% panel 2: all reduced
+\foreach \d in {0,...,3}{
+  \foreach \c in {0,...,3}{
+    \node[activecell, minimum size=5.6mm] at ({11.15+0.72*\c},{2.3-0.62*\d}) {$\Sigma$};
+  }
+}
+
+\draw[flow, draw=simtteal, line width=1pt] (3.35,1.35) -- (4.95,1.35)
+  node[midway, above, note] {rotate, add};
+\draw[flow, draw=simtteal, line width=1pt] (8.75,1.35) -- (10.35,1.35)
+  node[midway, above, note] {rotate, copy};
+
+\node[note, align=center, text width=130mm] at (7.0,-0.35)
+  {each step moves one chunk of $S/p$ bytes per device; total sent per device
+   is $2(p-1)S/p \le 2S$, independent of $p$};
+
+\end{tikzpicture}
+\caption[The ring all-reduce for $p=4$: the reduce-scatter phase leaves each device owning the fully\,\ldots]{The ring all-reduce for $p=4$: the reduce-scatter phase leaves each
+device owning the fully summed value of one chunk, and the all-gather phase
+circulates those chunks back. The reader should conclude that the total volume
+each device moves is bounded by twice the buffer regardless of how many
+devices participate, which is why the algorithm scales where a tree does not.}
+\label{fig:ch10-ringallreduce}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption[All-reduce of $S$ bytes over $p$ devices, derived in the text under the assumption that\,\ldots]{All-reduce of $S$ bytes over $p$ devices, derived in the text under
+the assumption that a $b$-byte transfer costs $L + b/B$ and that steps on the
+critical path do not overlap. The reader should conclude that the choice is
+governed by which term dominates: trees win when $L$ dominates, that is for
+small buffers, and the ring wins when $S/B$ dominates.}
+\label{tab:ch10-collectives}
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Algorithm & Steps & Latency term & Bandwidth term & Bytes per device \\
+\midrule
+Gather to one & $2(p-1)$ & $2(p-1)L$ & $2(p-1)\frac{S}{B}$
+              & $2(p-1)S$ at the root \\
+\addlinespace
+Binary tree   & $2\lceil\log_{2} p\rceil$ & $2\lceil\log_{2} p\rceil L$
+              & $2\lceil\log_{2} p\rceil \frac{S}{B}$
+              & $\Theta(S \log_{2} p)$ \\
+\addlinespace
+Ring          & $2(p-1)$ & $2(p-1)L$
+              & $\frac{2(p-1)}{p}\frac{S}{B} \le \frac{2S}{B}$
+              & $\frac{2(p-1)}{p}S \le 2S$ \\
+\bottomrule
+\end{tabular}
+\normalsize
+\end{table}
+
+The crossover is not a matter of taste. Instantiating
+\cref{eq:ch10-root,eq:ch10-tree,eq:ch10-ring-cost} with a stated per-message
+latency of $L = 5\ \mu\text{s}$ and a link bandwidth of $B = 25$~\gbs{} gives
+\cref{fig:ch10-collectivecost}: for a buffer of a few hundred megabytes the
+ring is an order of magnitude cheaper than the tree, and for a buffer of a few
+tens of kilobytes the ordering reverses, because the $2(p-1)L$ term that the
+ring accepts is no longer negligible against a bandwidth term that has almost
+vanished. A production collective library therefore implements all three and
+selects between them at run time on buffer size, device count and the measured
+topology of the node, which is why its behaviour is not predictable from the
+algorithm alone \citep{nvidia_nccl}; measurements of realised collective
+bandwidth on switched and unswitched nodes are reported by
+\citet{li2020nvlink}.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  name=big,
+  width=0.46\linewidth, height=5.6cm,
+  title={Large buffer, $S = 256$\,MB},
+  xlabel={Devices $p$}, ylabel={All-reduce time (ms)},
+  ymode=log, domain=2:64, samples=63,
+  xmin=2, xmax=64, ymin=5, ymax=3000,
+  legend pos=south east,
+]
+\addplot[draw=simtred]    {2*(x-1)*(0.005 + 10.24)};
+\addplot[draw=simtorange] {2*ceil(ln(x)/ln(2))*(0.005 + 10.24)};
+\addplot[draw=simtgreen]  {2*(x-1)*(0.005 + 10.24/x)};
+\legend{Gather to one, Binary tree, Ring}
+\end{axis}
+\begin{axis}[
+  simtaxis,
+  at={(big.right of south east)}, anchor=left of south west,
+  width=0.46\linewidth, height=5.6cm,
+  title={Small buffer, $S = 64$\,kB},
+  xlabel={Devices $p$}, ylabel={All-reduce time (ms)},
+  ymode=log, domain=2:64, samples=63,
+  xmin=2, xmax=64, ymin=0.005, ymax=3,
+  legend pos=south east,
+]
+\addplot[draw=simtred]    {2*(x-1)*(0.005 + 0.00256)};
+\addplot[draw=simtorange] {2*ceil(ln(x)/ln(2))*(0.005 + 0.00256)};
+\addplot[draw=simtgreen]  {2*(x-1)*(0.005 + 0.00256/x)};
+\legend{Gather to one, Binary tree, Ring}
+\end{axis}
+\end{tikzpicture}
+\caption[The three cost models evaluated under the stated assumptions $L = 5\ \mu\text{s}$\,\ldots]{The three cost models evaluated under the stated assumptions
+$L = 5\ \mu\text{s}$ and $B = 25$~\gbs{}; these curves are derived from
+\cref{eq:ch10-root,eq:ch10-tree,eq:ch10-ring-cost} and are not measurements.
+The reader should conclude that no single algorithm is correct, because the
+ring trades a latency term that grows with $p$ for a bandwidth term that does
+not, and which of the two dominates is decided by the buffer size.}
+\label{fig:ch10-collectivecost}
+\end{figure}
+
+\section{Three ways to partition a model}
+\label{sec:ch10-partitioning}
+
+Once the machine is fixed, the remaining freedom is which axis of the
+computation to cut, and each cut implies a different quantity that must cross
+the fabric. There are three, and the architectural content is entirely in the
+third column of \cref{tab:ch10-parallelism}.
+
+\emph{Data parallelism} replicates the parameters on every device and
+partitions the batch. Nothing needs to be communicated during the forward and
+backward passes; at the end of the step, the gradients must be all-reduced, so
+the volume is proportional to the parameter count and is paid once per step.
+
+\emph{Tensor, or intra-layer, parallelism} partitions the weight matrices of a
+single layer across devices, so each device computes a slice of that layer's
+output \citep{shoeybi2019megatron}. The communicated quantity is now an
+activation, and it must be exchanged twice per layer rather than once per
+step. The volume per exchange is smaller than the parameter buffer but the
+frequency is orders of magnitude higher, which is why this strategy is
+confined to devices inside one switched node.
+
+\emph{Pipeline parallelism} partitions the layers themselves, assigning a
+contiguous stage to each device \citep{narayanan2021efficient}. Only the
+activations at stage boundaries cross the fabric, in point-to-point transfers
+rather than collectives, so the volume is the smallest of the three. The cost
+is not bandwidth but idleness: a stage cannot start until its predecessor has
+produced input, so the pipeline has a fill-and-drain bubble whose relative
+size falls as the number of microbatches rises.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=1.0, transform shape]
+
+\node[hdr] at (1.7,3.35) {Data parallel};
+\node[hdr] at (6.7,3.35) {Tensor parallel};
+\node[hdr] at (11.7,3.35) {Pipeline parallel};
+
+% ---- data parallel: two full replicas, batch split
+\foreach \r in {0,1}{
+  \foreach \k in {0,...,3}{
+    \node[alublk, minimum width=13mm, minimum height=5mm]
+      at ({0.85+1.7*\r},{2.65-0.66*\k}) {L\k};
+  }
+  \node[note] at ({0.85+1.7*\r},0.05) {GPU\,\r};
+  \node[note] at ({0.85+1.7*\r},-0.33) {batch half \r};
+}
+\draw[flow, draw=simtteal, <->] (1.55,0.05) -- (1.85,0.05);
+\node[note, align=center] at (1.7,-0.95) {all-reduce gradients,\\once per step};
+
+% ---- tensor parallel: each layer split across two devices
+\foreach \k in {0,...,3}{
+  \node[alublk, minimum width=13mm, minimum height=5mm]
+    at (5.85,{2.65-0.66*\k}) {L\k, half a};
+  \node[alublk, minimum width=13mm, minimum height=5mm]
+    at (7.55,{2.65-0.66*\k}) {L\k, half b};
+  \draw[flow, draw=simtteal, <->]
+    (6.55,{2.65-0.66*\k}) -- (6.85,{2.65-0.66*\k});
+}
+\node[note] at (5.85,0.05) {GPU\,0};
+\node[note] at (7.55,0.05) {GPU\,1};
+\node[note, align=center] at (6.7,-0.75)
+  {all-reduce activations,\\twice per layer};
+
+% ---- pipeline parallel: layers split by stage
+\foreach \k in {0,...,3}{
+  \node[alublk, minimum width=13mm, minimum height=5mm]
+    (s\k) at (11.5,{2.75-0.72*\k}) {L\k};
+}
+\draw[draw=simtgray, dashed] (10.60,1.79) rectangle (12.40,3.06);
+\draw[draw=simtgray, dashed] (10.60,0.47) rectangle (12.40,1.74);
+\node[note, anchor=west] at (12.50,2.42) {GPU\,0};
+\node[note, anchor=west] at (12.50,1.10) {GPU\,1};
+\draw[flow, draw=simtteal, ->] (10.40,2.09) -- (10.40,1.43);
+\node[note, anchor=east, align=right] at (10.30,1.76) {stage\\boundary};
+\node[note, align=center] at (11.5,-0.45)
+  {point-to-point activations,\\once per microbatch};
+
+\end{tikzpicture}
+\caption[The same four-layer model cut along three different axes: across the batch, across each\,\ldots]{The same four-layer model cut along three different axes: across the
+batch, across each layer's width, and across the layer sequence. The reader
+should conclude that the three strategies differ chiefly in what crosses the
+fabric and how often, which is what determines whether a given cut may span
+nodes or must stay inside one.}
+\label{fig:ch10-parallelism}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\small
+\caption[What each partitioning strategy replicates, partitions and exchanges]{What each partitioning strategy replicates, partitions and exchanges
+\citep{shoeybi2019megatron,narayanan2021efficient}. The reader should conclude
+that the exchange frequency, not the exchange volume, decides which strategy
+can tolerate a slow link: data parallelism communicates the most but least
+often, tensor parallelism the least but most often.}
+\label{tab:ch10-parallelism}
+\begin{tabular}{@{}l
+  >{\raggedright\arraybackslash}p{20mm}
+  >{\raggedright\arraybackslash}p{22mm}
+  >{\raggedright\arraybackslash}p{22mm}
+  >{\raggedright\arraybackslash}p{20mm}
+  >{\raggedright\arraybackslash}p{22mm}@{}}
+\toprule
+Strategy & Replicated & Partitioned & Exchanged & Operation & Frequency \\
+\midrule
+Data     & Full parameter set & Batch samples
+         & Gradients, one parameter set & All-reduce
+         & Once per optimiser step \\
+\addlinespace
+Tensor   & Layer input activations & Weight matrices within a layer
+         & Partial activations & All-reduce
+         & Twice per layer, per pass \\
+\addlinespace
+Pipeline & Nothing & Layer sequence across stages
+         & Boundary activations & Point-to-point
+         & Once per microbatch, per boundary \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Real systems compose all three, choosing tensor parallelism within a switched
+node, pipeline parallelism across nodes and data parallelism across replicas
+of the whole arrangement, precisely because that ordering matches the
+communication frequencies against the bandwidth hierarchy of
+\cref{fig:ch10-linkbw} \citep{narayanan2021efficient}.
+\Cref{fig:ch10-composition} draws the assignment. Read it as a sorting
+argument: the strategy that communicates most often is placed on the fastest
+tier available, and the strategy that communicates least often is placed on
+the slowest, which is the only free variable the system designer has once the
+model and the machine are both fixed.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[scale=0.95, transform shape]
+
+% --- tier 1: tensor parallel inside a node
+\node[hdr, anchor=west] at (0.1,3.6) {Inside one node, over the switched fabric};
+\draw[draw=simtteal, rounded corners=3pt] (0.1,2.55) rectangle (8.4,3.35);
+\foreach \i in {0,...,7}{
+  \node[alublk, minimum width=7mm, minimum height=5mm]
+    at ({0.65+1.02*\i},2.95) {G\i};
+}
+\node[note, anchor=west, text width=34mm] at (8.65,2.95)
+  {tensor parallel: activations, twice per layer};
+
+% --- tier 2: pipeline parallel between nodes
+\node[hdr, anchor=west] at (0.1,2.05) {Between nodes, over the cluster network};
+\draw[draw=simtteal, rounded corners=3pt] (0.1,1.0) rectangle (8.4,1.8);
+\foreach \i in {0,...,3}{
+  \node[netblk, minimum width=14mm, minimum height=5mm]
+    (nd\i) at ({1.25+2.0*\i},1.4) {node \i};
+}
+\foreach \i [evaluate=\i as \j using int(\i+1)] in {0,...,2}{
+  \draw[flow, draw=simtteal] (nd\i) -- (nd\j);
+}
+\node[note, anchor=west, text width=34mm] at (8.65,1.4)
+  {pipeline parallel: boundary activations, once per microbatch};
+
+% --- tier 3: data parallel across replicas
+\node[hdr, anchor=west] at (0.1,0.5) {Across replicas of the whole arrangement};
+\draw[draw=simtteal, rounded corners=3pt] (0.1,-0.55) rectangle (8.4,0.25);
+\foreach \i in {0,1,2}{
+  \node[memblk, minimum width=20mm, minimum height=5mm]
+    (rp\i) at ({1.65+2.55*\i},-0.15) {replica \i};
+}
+\draw[flow, draw=simtteal, <->] (rp0) -- (rp1);
+\draw[flow, draw=simtteal, <->] (rp1) -- (rp2);
+\node[note, anchor=west, text width=34mm] at (8.65,-0.15)
+  {data parallel: gradient all-reduce, once per step};
+
+\node[note, anchor=west, text width=34mm, text=simtteal] at (8.65,-1.05)
+  {exchange frequency falls down the page, as link bandwidth does};
+
+\end{tikzpicture}
+\caption[The three strategies assigned to the three tiers of the bandwidth hierarchy, most frequent\,\ldots]{The three strategies assigned to the three tiers of the bandwidth
+hierarchy, most frequent communication on the fastest tier. The reader should
+conclude that the composition is not arbitrary: it is forced by matching each
+strategy's exchange frequency against the link rates of
+\cref{fig:ch10-linkbw}, and any other assignment would place frequent traffic
+on a slow tier.}
+\label{fig:ch10-composition}
+\end{figure}
+
+\section{What the abstraction does not hide}
+\label{sec:ch10-limits}
+
+The fabric makes a set of devices look like one machine. Four things reliably
+break the resemblance, and an honest chapter names them.
+
+\emph{Amdahl's law returns at cluster scale.} Some part of a step does not
+parallelise: the optimiser update on a replicated parameter, the checkpoint,
+the input pipeline. With serial fraction $f$, the classical bound of
+\bca{12.2.3} gives $S(p) = 1/\!\left(f + (1-f)/p\right)$ and hence
+$S(\infty) = 1/f$, unchanged by any amount of bandwidth
+\citep{amdahl1967,hill2008amdahl}. Communication is worse than serial work,
+because it grows with $p$ rather than merely failing to shrink. Combining the
+ring cost of \cref{eq:ch10-ring-cost} with perfectly divisible computation of
+single-device duration $t_{1}$, and writing $\gamma = (2S/B)/t_{1}$ for the
+cost of one buffer exchange relative to that computation, the parallel step
+time is $t_{p} = t_{1}/p + \gamma t_{1}(p-1)/p$ and the scaling efficiency is
+\begin{equation}
+E(p) \;=\; \frac{t_{1}}{p\,t_{p}}
+     \;=\; \frac{t_{1}}{t_{1} + \gamma t_{1}(p-1)}
+     \;=\; \frac{1}{1 + \gamma\,(p-1)} .
+\label{eq:ch10-scaling}
+\end{equation}
+\Cref{fig:ch10-scaling} plots it. The shape is hyperbolic rather than
+exponential, which is the good news; the bad news is that $\gamma$ is fixed by
+the ratio of buffer size to arithmetic per step, so improving it means
+changing the partitioning, not tuning the code.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  simtaxis,
+  width=0.8\linewidth, height=6.0cm,
+  xlabel={Devices $p$}, ylabel={Scaling efficiency $E(p)$},
+  domain=1:64, samples=64,
+  xmin=1, xmax=64, ymin=0, ymax=1.02,
+  legend pos=north east,
+]
+\addplot[draw=simtgreen, thick] {1/(1+0.001*(x-1))};
+\addplot[draw=simtblue,  thick] {1/(1+0.005*(x-1))};
+\addplot[draw=simtorange,thick] {1/(1+0.02*(x-1))};
+\addplot[draw=simtred,   thick] {1/(1+0.08*(x-1))};
+\legend{$\gamma=0.001$, $\gamma=0.005$, $\gamma=0.02$, $\gamma=0.08$}
+\end{axis}
+\end{tikzpicture}
+\caption[Scaling efficiency derived in \cref{eq:ch10-scaling} for four values of the\,\ldots]{Scaling efficiency derived in \cref{eq:ch10-scaling} for four values
+of the communication-to-computation ratio $\gamma$, under the stated
+assumptions of a ring all-reduce and perfectly divisible computation. The
+reader should conclude that the device count at which efficiency collapses is
+set entirely by $\gamma$, so the design question is how much arithmetic each
+exchanged byte buys, not how many devices are available.}
+\label{fig:ch10-scaling}
+\end{figure}
+
+\emph{The slowest device sets the pace.} A collective is a barrier, so a step
+costs $\max_{i} t_{i}$ rather than the mean. Load imbalance that would be
+absorbed inside an \sm{} by the warp scheduler --- which simply issues from
+whichever warp is ready --- is not absorbed here, because there is no other
+work to issue. A one-per-cent spread across devices costs one per cent of
+every step, permanently.
+
+\emph{Host staging still bounds transfers.} A transfer from pageable host
+memory must be staged through a driver-owned buffer, so the effective rate is
+lower than the link rate; page-locked allocations remove the staging copy at
+the cost of pinning physical pages
+\citep{nvidia_best_practices,li2020nvlink}. The programmer who ignores this
+sees a fabric performing far below specification and no explanation.
+
+\emph{The illusion ends at the pointer.} The unified address space of
+\cref{sec:ch10-nvlink} lets a thread dereference remote memory, but it does
+not make remote memory as fast as local memory. The moment performance
+matters, the programmer must know which device a pointer refers to --- which
+is to say, the abstraction that was offered has been withdrawn exactly where
+it would have been most useful. This is the same trade as divergence
+(\cref{ch:divergence}) and as coalescing (\cref{ch:memory}), stated one level
+of the hierarchy higher, and it is the last instance of the pattern this paper
+has been tracking since \cref{ch:second-processor}.
+\Cref{tab:ch10-leaks} collects the four.
+
+\begin{table}[tbp]
+\centering
+\small
+\caption[The four places where the single-machine illusion fails, the symptom each produces, and the\,\ldots]{The four places where the single-machine illusion fails, the symptom
+each produces, and the earlier chapter that established the same mechanism at
+a smaller scale. The reader should conclude that scaling out introduces no
+genuinely new failure mode; it re-instantiates the ones already paid for
+within a die, at a granularity where they are more expensive to repair.}
+\label{tab:ch10-leaks}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{28mm}
+                  >{\raggedright\arraybackslash}p{42mm}
+                  >{\raggedright\arraybackslash}p{42mm}@{}}
+\toprule
+Leak & Symptom the programmer sees & Same mechanism, smaller scale \\
+\midrule
+Serial fraction & Speedup saturates at $1/f$ however many devices are added
+                & Amdahl's bound on any parallel region, \bca{12.2.3} \\
+\addlinespace
+Stragglers & Step time tracks the slowest device, not the mean
+           & Warp-level load imbalance, \cref{ch:divergence} \\
+\addlinespace
+Host staging & Transfers run below the quoted link rate for no visible reason
+             & Uncoalesced access running below peak bandwidth,
+               \cref{ch:memory} \\
+\addlinespace
+Pointer provenance & A correct program is slow because a pointer was remote
+                   & A correct kernel is slow because its accesses were
+                     scattered, \cref{ch:cuda} \\
+\bottomrule
+\end{tabular}
+\end{table}

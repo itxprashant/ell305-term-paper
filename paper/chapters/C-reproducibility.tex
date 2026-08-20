@@ -1,0 +1,238 @@
+% ---------------------------------------------------------------------------
+% Appendix C -- reproducibility                          budget: 6 pages
+% ---------------------------------------------------------------------------
+\chapter{Reproducibility}
+\label{app:repro}
+
+Every measured number in \cref{ch:sgemm} came from the procedure in this
+appendix. It is written so that a reader with access to any CUDA device of
+compute capability 7.0 or later can repeat the experiment and get numbers that
+are comparable in structure, if not in magnitude, to ours.
+
+\section{What is in the repository}
+\label{sec:appC-layout}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}lp{0.56\linewidth}@{}}
+\toprule
+\textbf{Path} & \textbf{Contents} \\
+\midrule
+\code{paper/} & LaTeX sources; \code{make} builds the document,
+                \code{make stats} reports pages, words and float counts \\
+\code{paper/tables/} & Generated LaTeX fragments; every measured number in the
+                       document enters through this directory \\
+\code{experiments/sgemm/common.cuh} & Error checking, device query, timing
+                                      protocol, traffic model, CSV writer \\
+\code{experiments/sgemm/kernels.cuh} & Versions 1 to 8 \\
+\code{experiments/sgemm/kernels\_wmma.cuh} & Version 9 and the format conversion \\
+\code{experiments/sgemm/machine.cuh} & Microbenchmarks for the two Roofline
+                                       ceilings \\
+\code{experiments/sgemm/bench.cu} & Driver: runs, verifies, records \\
+\code{experiments/sgemm/make\_tables.py} & Turns the CSV into the tables and
+                                           pgfplots figures of \cref{ch:sgemm} \\
+\code{experiments/sgemm/run\_colab.ipynb} & End-to-end notebook for a hosted GPU
+                                            session \\
+\bottomrule
+\end{tabular}
+\caption[Repository layout]{Repository layout. The separation matters: no LaTeX source contains a
+measured number, and no measurement code contains a formatting decision, so the
+two can be re-run independently.}
+\label{tab:appC-layout}
+\end{table}
+
+\section{Running the experiment}
+\label{sec:appC-running}
+
+\begin{lstlisting}[language=bash, caption={The complete procedure. \code{ARCH}
+must match the device: 70 for Volta, 75 for Turing, 80 for Ampere, 89 for Ada.},
+label={lst:appC-commands}]
+cd experiments/sgemm
+
+# 1. Build. -Xptxas -v is on, so the compiler prints the register count and
+#    shared-memory footprint of every kernel; those are the resource numbers
+#    the occupancy argument of the paper depends on.
+make ARCH=75
+
+# 2. Smoke test: one size, few repetitions. Every version must print "ok".
+#    A "FAIL" means a kernel is wrong and its timing is meaningless.
+make quick
+
+# 3. Full measurement: three sizes, twenty timed repetitions, median reported.
+make run          # writes results.csv and machine.csv
+
+# 4. Regenerate the paper's tables and figures from the measurements.
+make tables       # writes ../../paper/tables/*.tex
+
+# 5. Rebuild the document.
+cd ../../paper && make && make stats
+\end{lstlisting}
+
+Without a local GPU, open \code{run\_colab.ipynb} in a hosted notebook session
+with a GPU runtime and run the cells in order. The notebook reads the compute
+capability from the driver rather than assuming it, builds, verifies, measures,
+and writes the same two CSV files.
+
+\section{The protocol, precisely}
+\label{sec:appC-protocol}
+
+\begin{enumerate}[leftmargin=*,itemsep=3pt]
+  \item \textbf{Device interrogation.} Every architectural parameter used in the
+        paper's derivations --- multiprocessor count, clocks, memory bus width,
+        registers and \smem{} per multiprocessor, maximum resident threads --- is
+        queried from the runtime and written into every row of the CSV. Nothing
+        is assumed from a specification sheet.
+  \item \textbf{Machine ceilings.} Before any kernel is timed, the two Roofline
+        roofs are microbenchmarked: a streaming triad over arrays of
+        \SI{256}{\mebi\byte} each, far beyond the last-level cache, and a
+        register-resident chain of independent fused multiply-adds with sixteen
+        accumulators per thread. On a device with a matrix unit a third ceiling
+        is measured the same way. All three are written to \code{machine.csv}.
+  \item \textbf{Warm-up.} Three untimed runs per kernel, discarded. This removes
+        just-in-time compilation, first-touch page faults and the initial clock
+        ramp from the measurement.
+  \item \textbf{Timing.} Twenty timed runs per kernel, each bracketed by its own
+        CUDA event pair, with the device synchronised on each event. The two
+        naive versions are given five runs instead of twenty at the larger sizes
+        because they are three orders of magnitude slower; the count is recorded
+        per row.
+  \item \textbf{Reduction.} The median of the timed runs is reported. The
+        minimum and maximum are recorded so that the spread is visible in the
+        CSV. The median is used rather than the minimum because the minimum
+        reports whichever run caught the highest boost clock.
+  \item \textbf{Verification.} After timing, the output is copied back and
+        compared elementwise against the vendor library result for the same
+        inputs. Both the maximum absolute error and the relative Frobenius error
+        are recorded. Single-precision versions are held to a relative tolerance
+        of \num{1e-4}, which accommodates a different summation order; the
+        half-precision version is held to \num{2e-2}, because its multiplicands
+        have been rounded and it therefore computes a different function.
+  \item \textbf{Occupancy.} Registers per thread and static \smem{} per block
+        come from \code{cudaFuncGetAttributes}; resident blocks per
+        multiprocessor come from the runtime occupancy calculator,
+        \code{cudaOccupancyMaxActive\-BlocksPerMultiprocessor}.
+        This is the theoretical occupancy of the launch configuration, not the
+        achieved occupancy a hardware profiler reports, and the paper never
+        calls it the latter.
+  \item \textbf{Inputs.} $\matA$ and $\matB$ are filled from a Mersenne Twister
+        with a fixed seed derived from the problem size, so a repeat run uses
+        identical data. $\matC$ starts at zero. $\alpha = 1$ and $\beta = 0$,
+        which makes every kernel idempotent so that repeated timing runs cannot
+        accumulate into $\matC$, while the load of $\matC$ is still issued so
+        that the traffic model counting it remains accurate.
+\end{enumerate}
+
+\section{The results schema}
+\label{sec:appC-schema}
+
+One row per (problem size, version). The platform columns are repeated on every
+row deliberately, so that a single row remains self-describing when it is
+extracted from the file.
+
+\begin{longtable}{@{}
+  >{\raggedright\arraybackslash}p{0.29\linewidth}
+  >{\raggedright\arraybackslash}p{0.63\linewidth}@{}}
+\caption[Columns of \code{results.csv}]{Columns of \code{results.csv}. The distinction between measured,
+derived and queried columns is the distinction the paper maintains throughout:
+only measured columns are evidence, derived columns are predictions, and queried
+columns are the platform.}
+\label{tab:appC-schema}\\
+\toprule
+\textbf{Column} & \textbf{Meaning and provenance} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Column} & \textbf{Meaning and provenance} \\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+\code{gpu\_name}, \code{cc}, \code{sm\_count} & Device identity and
+multiprocessor count. Queried. \\
+\code{sm\_clock\_mhz}, \code{mem\_clock\_mhz}, \code{mem\_bus\_bits} & Nominal
+clocks and memory interface width. Queried; nominal, not the clock actually
+sustained during the run. \\
+\code{driver}, \code{runtime} & Driver and CUDA runtime versions. Queried, and
+part of the experiment: register allocation depends on the toolkit. \\
+\code{N} & Problem dimension; matrices are $N \times N$. \\
+\code{version} & Ladder position 1 to 10; identifiers above 10 are labelled
+diagnostics, not rungs. \\
+\code{label} & Human-readable name of the version, used verbatim in the paper's
+tables. \\
+\code{precision} & \code{fp32}, or \code{fp16\_fp32} where multiplicands are
+rounded to binary16 and accumulation stays binary32. \\
+\code{time\_ms\_median} & Median of the timed runs. \textbf{Measured}; this is
+the number the paper reports. \\
+\code{time\_ms\_min}, \code{time\_ms\_max} & Extremes of the same distribution,
+so the spread can be inspected. Measured. \\
+\code{runs} & Number of timed runs contributing to the distribution. \\
+\code{gflops\_median} & $2N^3$ divided by the median time. Measured, given the
+convention that a multiply-add counts as two operations. \\
+\code{model\_bytes}, \code{model\_ai} & Compulsory traffic and arithmetic
+intensity from the traffic model of \cref{sec:ch8-traffic}.
+\textbf{Derived}, not measured. \\
+\code{threads\_per\_block}, \code{blocks\_per\_sm}, \code{occupancy\_pct} &
+Launch configuration and theoretical occupancy from the runtime occupancy
+calculator. Queried. Zero for vendor-library rows, which expose no kernel
+handle. \\
+\code{regs\_per\_thread}, \code{smem\_bytes} & Resource footprint reported by
+the runtime for the compiled kernel. Queried. \\
+\code{max\_abs\_err}, \code{rel\_fro\_err} & Elementwise and Frobenius error
+against the vendor-library reference. Measured. \\
+\code{verified} & One if the relative error was within tolerance, zero
+otherwise. A zero here invalidates the timing on the same row. \\
+\end{longtable}
+
+\code{machine.csv} has a single row: the device identity, the theoretical
+bandwidth computed from the queried clocks, the measured streaming bandwidth,
+the measured arithmetic peaks for the scalar and matrix pipelines, and the two
+ridge points derived from them.
+
+\section{What to expect to differ}
+\label{sec:appC-differ}
+
+A repeat of this experiment on other hardware will not reproduce our absolute
+numbers, and should not be expected to. Four things vary, in roughly decreasing
+order of effect.
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{The device.} A different generation changes both roofs, the
+        ridge point, and therefore which versions are bandwidth bound at all. On
+        a machine with a much higher ridge point, more of the ladder stays
+        memory limited for longer.
+  \item \textbf{The clock policy.} A hosted session on a consumer part boosts
+        opportunistically and thermally throttles. This is the single largest
+        source of run-to-run variation in our measurements and the reason the
+        median is reported.
+  \item \textbf{The toolkit.} Register allocation, unrolling decisions and
+        instruction scheduling are compiler outputs. A different release changes
+        the register count, which changes occupancy, which can change the
+        ranking of the last few versions.
+  \item \textbf{The library.} Version~10 dispatches among many internal kernels
+        by problem shape and architecture, so the vendor roof moves with the
+        library version as well as with the hardware.
+\end{enumerate}
+
+What should reproduce is the \emph{structure}: coalescing should give a large
+gain at unchanged arithmetic intensity, blocking should move the kernel right on
+the Roofline, register blocking should beat full-occupancy tiling, removing a
+32-way bank conflict should be worth a clear margin, and the matrix unit should
+sit above the single-precision roof while computing something different. Those
+are claims about the architecture rather than about one chip, and they are what
+\cref{ch:sgemm} argues.
+
+\section{Honest statement of scope}
+\label{sec:appC-scope}
+
+The measurements in this paper were made on one consumer-class GPU in a hosted
+notebook session, by six undergraduates over a term. They are not a
+publication-grade performance study: there is no error bar over multiple
+devices, no controlled thermal environment, no profiler-derived counter
+analysis, and no comparison against a tuned CPU implementation of the same
+kernel. What they are is a set of controlled comparisons, each isolating one
+architectural mechanism, made with a protocol stated in advance and with every
+version verified for correctness before its timing was believed. Where a
+question needed more than that apparatus can supply --- instruction latencies,
+cache geometry, matrix-unit internals --- the paper cites the microbenchmarking
+literature instead of guessing, and says which of the two it is doing.
